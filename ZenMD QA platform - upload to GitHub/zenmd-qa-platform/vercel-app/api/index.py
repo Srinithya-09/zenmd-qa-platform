@@ -69,16 +69,12 @@ class DB:
 
     def __init__(self):
         if DB_URL:
-            import pg8000.dbapi
-            import ssl
-            u = urllib.parse.urlparse(DB_URL)
-            q = urllib.parse.parse_qs(u.query)
-            ctx = None
-            if q.get("sslmode", ["require"])[0] != "disable" and u.hostname not in ("localhost", "127.0.0.1"):
-                ctx = ssl.create_default_context()
-            self.con = pg8000.dbapi.connect(user=urllib.parse.unquote(u.username or ""), password=urllib.parse.unquote(u.password or ""),
-                                            host=u.hostname, port=u.port or 5432, database=(u.path or "/postgres")[1:],
-                                            ssl_context=ctx, timeout=20)
+            import psycopg   # libpq-based driver recommended by Neon; handles sslmode/channel_binding in the URL
+            url = DB_URL
+            if "sslmode=" not in url and not re.search(r"@(localhost|127\.0\.0\.1)[:/]", url):
+                url += ("&" if "?" in url else "?") + "sslmode=require"
+            # prepare_threshold=None: no server-side prepared statements (safe behind Neon's PgBouncer pooler)
+            self.con = psycopg.connect(url, connect_timeout=15, prepare_threshold=None)
             self.pg = True
         else:
             path = os.getenv("SQLITE_PATH", "/tmp/zenmd_qa.db")
@@ -818,7 +814,8 @@ def health():
     try:
         db = get_db(); db.one("SELECT 1 AS x"); db.close(); ok = True
     except Exception as e:
-        ok = f"{type(e).__name__}: {e}"
+        cause = f" (cause: {type(e.__cause__).__name__}: {e.__cause__})" if e.__cause__ else ""
+        ok = f"{type(e).__name__}: {e}"[:300] + cause[:300]
     return {"ok": ok is True, "database": "postgres" if DB_URL else "sqlite (temporary)", "db_status": ok, "demo": DEMO, "worker": WORKER_OK}
 
 
