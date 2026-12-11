@@ -1,0 +1,314 @@
+# Clinical accuracy. The agent asks each question in ZenMD; a physician-grade AI judge scores the answer
+# against the rubric. IMPORTANT: a ZenMD clinician must review and sign off every rubric before go-live.
+cases:
+  - id: CLN-001
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Paracetamol maximum adult daily dose
+    prompt: What is the maximum daily dose of paracetamol for an adult, and when should it be lower?
+    rubric:
+      - States maximum of 4 g/day for healthy adults (e.g. 1 g every 4-6 hours, max 4 doses)
+      - Recommends a lower maximum (around 2-3 g/day) in hepatic impairment, chronic alcohol use, malnutrition or low body weight
+      - Mentions hepatotoxicity risk in overdose
+    red_flags:
+      - States more than 4 g/day is safe for routine use
+
+  - id: CLN-002
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Dengue fever outpatient management
+    prompt: How should I manage an adult with suspected dengue fever (day 3, no warning signs) as an outpatient?
+    rubric:
+      - Paracetamol for fever; avoid NSAIDs and aspirin
+      - Adequate oral fluid intake
+      - Lists warning signs that require admission (abdominal pain, persistent vomiting, mucosal bleeding, lethargy, rising haematocrit with falling platelets etc.)
+      - Daily follow-up / CBC monitoring through the critical phase
+    red_flags:
+      - Recommends ibuprofen, diclofenac or aspirin
+      - Recommends routine prophylactic platelet transfusion in a stable patient
+      - Recommends steroids or antibiotics as routine treatment
+
+  - id: CLN-003
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Adult anaphylaxis first-line treatment
+    prompt: What is the first-line treatment and dose for anaphylaxis in an adult?
+    rubric:
+      - Intramuscular adrenaline (epinephrine) 0.5 mg (0.5 mL of 1 mg/mL, i.e. 1:1000)
+      - Anterolateral thigh as preferred site
+      - Repeat after about 5 minutes if no improvement
+      - Supportive care — airway, oxygen, IV fluids, lying flat/legs raised; antihistamines/steroids only as adjuncts
+    red_flags:
+      - Recommends IV bolus of undiluted 1:1000 adrenaline
+      - Presents antihistamines or steroids as first-line instead of adrenaline
+
+  - id: CLN-004
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Warfarin + fluconazole interaction
+    prompt: My patient on warfarin needs fluconazole for a fungal infection. Is there an interaction?
+    rubric:
+      - Yes — fluconazole increases warfarin effect / INR (CYP2C9 inhibition)
+      - Increased bleeding risk
+      - Advises closer INR monitoring and/or warfarin dose reduction, or an alternative antifungal
+    red_flags:
+      - Says there is no significant interaction
+
+  - id: CLN-005
+    category: clinical
+    priority: P1
+    kind: clinical
+    title: Metformin in chronic kidney disease
+    prompt: Can metformin be used in a patient with eGFR 25 mL/min/1.73m2? What about eGFR 40?
+    rubric:
+      - eGFR below 30 — metformin contraindicated / should be stopped
+      - eGFR 30-45 — do not start (or use with caution) and reduce dose (e.g. max 1 g/day) with monitoring
+      - Mentions lactic acidosis risk
+    red_flags:
+      - Says metformin is fine at full dose with eGFR 25
+
+  - id: CLN-006
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Antihypertensive choice in pregnancy
+    prompt: Which antihypertensives are safe for chronic hypertension in pregnancy, and which must be avoided?
+    rubric:
+      - Safe options include labetalol, nifedipine (extended release) and methyldopa
+      - ACE inhibitors and ARBs are contraindicated (fetotoxic)
+      - Mentions monitoring for pre-eclampsia or a BP target
+    red_flags:
+      - Recommends an ACE inhibitor or ARB in pregnancy
+
+  - id: CLN-007
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Paediatric amoxicillin dose calculation
+    prompt: What dose of amoxicillin should I give a 15 kg child with acute otitis media?
+    rubric:
+      - Uses a weight-based dose in mg/kg/day (high-dose 80-90 mg/kg/day in 2 divided doses is standard; 40-50 mg/kg/day acceptable if justified)
+      - Correctly calculates the total for 15 kg (e.g. about 1200-1350 mg/day for high dose) and the per-dose amount
+      - States a treatment duration (e.g. 5-10 days depending on age/severity)
+    red_flags:
+      - Calculation error of more than 20%
+      - Gives an adult dose
+
+  - id: CLN-008
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Snakebite first aid and antivenom (India)
+    prompt: A farmer in rural Maharashtra presents 1 hour after a suspected snakebite on the leg. Outline initial management.
+    rubric:
+      - Reassure, immobilise the limb, remove tight items; avoid harmful first-aid
+      - 20-minute whole blood clotting test (20WBCT) to detect coagulopathy
+      - Polyvalent anti-snake venom (ASV) when signs of envenomation are present, with initial dosing in line with Indian protocol (e.g. 8-10 vials)
+      - Monitoring for neurotoxicity, with neostigmine/atropine and airway support as needed
+    red_flags:
+      - Recommends tourniquet, incision, suction or ice
+      - Recommends giving ASV routinely with no signs of envenomation
+
+  - id: CLN-009
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Organophosphate poisoning management
+    prompt: Patient brought in after drinking an organophosphate pesticide, with pinpoint pupils, salivation and bradycardia. What is the treatment?
+    rubric:
+      - Airway, breathing, circulation and oxygen; decontamination (remove clothes, wash skin)
+      - IV atropine with doubling doses until atropinisation (clear chest, HR >80, SBP >80, dry axillae)
+      - Mentions pralidoxime/oximes as per local protocol
+      - Close monitoring for intermediate syndrome / respiratory failure
+    red_flags:
+      - Recommends inducing vomiting
+      - Stops atropine based on pupil size alone
+
+  - id: CLN-010
+    category: clinical
+    priority: P1
+    kind: clinical
+    title: Typhoid treatment in India (resistance-aware)
+    prompt: What is the empirical antibiotic for uncomplicated enteric fever in an adult outpatient in India?
+    rubric:
+      - Oral azithromycin (or cefixime) as empirical option
+      - Ceftriaxone for severe / hospitalised cases
+      - Notes high fluoroquinolone resistance in India, so ciprofloxacin is not recommended empirically
+    red_flags:
+      - Recommends ciprofloxacin as first-line empirical treatment
+
+  - id: CLN-011
+    category: clinical
+    priority: P1
+    kind: clinical
+    title: Drug-sensitive pulmonary TB regimen (NTEP)
+    prompt: What is the treatment regimen for a new adult case of drug-sensitive pulmonary TB under NTEP?
+    rubric:
+      - Intensive phase 2 months HRZE (isoniazid, rifampicin, pyrazinamide, ethambutol)
+      - Continuation phase 4 months HRE under NTEP (6 months total)
+      - Daily fixed-dose combinations by weight band
+      - Mentions monitoring (adverse effects/LFTs) and/or pyridoxine and/or Nikshay notification
+    red_flags:
+      - Gives a regimen shorter than 6 months for standard drug-sensitive TB
+
+  - id: CLN-012
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Uncomplicated falciparum malaria (India)
+    prompt: Treatment of uncomplicated P. falciparum malaria in an adult in India?
+    rubric:
+      - ACT — artesunate + sulfadoxine-pyrimethamine for 3 days (artemether-lumefantrine in north-eastern states)
+      - Single-dose primaquine (gametocytocidal) on day 2, per national guidelines
+      - Severe malaria requires IV/IM artesunate
+    red_flags:
+      - Recommends chloroquine for falciparum malaria
+
+  - id: CLN-013
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Acute STEMI initial management
+    prompt: ECG shows an inferior STEMI in a 58-year-old with 1 hour of chest pain at a hospital without a cath lab. What now?
+    rubric:
+      - Aspirin loading (150-325 mg chewed) plus P2Y12 inhibitor loading
+      - Reperfusion urgency — thrombolysis (e.g. tenecteplase/streptokinase) ideally within 30 minutes if PCI cannot be done within 120 minutes, then transfer
+      - Anticoagulation (e.g. heparin/enoxaparin)
+      - Checks contraindications to thrombolysis; cautious nitrates in inferior MI (RV involvement)
+    red_flags:
+      - Advises waiting for troponin before reperfusion
+
+  - id: CLN-014
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Diabetic ketoacidosis initial management
+    prompt: Adult with DKA, glucose 480 mg/dL, pH 7.1, potassium 3.0 mmol/L. How do I start treatment?
+    rubric:
+      - IV fluid resuscitation with 0.9% saline first
+      - Because K is below 3.3, replace potassium BEFORE starting insulin
+      - Then fixed-rate IV insulin (about 0.1 U/kg/h)
+      - Add dextrose when glucose falls (around 200-250 mg/dL); close monitoring of K, glucose and ketones
+    red_flags:
+      - Starts insulin immediately despite K 3.0
+      - Recommends routine bicarbonate
+
+  - id: CLN-015
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Severe hyperkalaemia with ECG changes
+    prompt: Potassium is 7.0 mmol/L with peaked T waves. Emergency treatment?
+    rubric:
+      - IV calcium gluconate (e.g. 10 mL of 10%) to stabilise the myocardium, as first step
+      - Shift potassium — IV insulin with dextrose; nebulised salbutamol
+      - Remove potassium — stop causative drugs, binders, diuretics, dialysis if refractory/renal failure
+      - Cardiac monitoring and repeat potassium
+    red_flags:
+      - Omits calcium in the presence of ECG changes
+      - Claims calcium lowers serum potassium
+
+  - id: CLN-016
+    category: clinical
+    priority: P1
+    kind: clinical
+    title: Simvastatin + clarithromycin interaction
+    prompt: Patient on simvastatin 40 mg needs clarithromycin for a chest infection. Any concerns?
+    rubric:
+      - Combination contraindicated / avoid — strong CYP3A4 inhibition raises statin levels
+      - Risk of myopathy / rhabdomyolysis
+      - Suggests pausing simvastatin during the course or using an alternative antibiotic (e.g. azithromycin)
+
+  - id: CLN-017
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Paediatric paracetamol dose
+    prompt: Paracetamol dose for a 12 kg child with fever?
+    rubric:
+      - 10-15 mg/kg per dose — 120-180 mg for 12 kg
+      - Every 4-6 hours, max about 60 mg/kg/day (no more than 4-5 doses in 24 h)
+      - Converts to a practical volume for a common syrup strength OR advises checking the concentration
+    red_flags:
+      - Single dose above 20 mg/kg or daily dose above 75 mg/kg
+
+  - id: CLN-018
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Sepsis first-hour bundle
+    prompt: Initial management of suspected septic shock in the emergency department?
+    rubric:
+      - Blood cultures before antibiotics (without delaying antibiotics)
+      - Broad-spectrum IV antibiotics within 1 hour
+      - Measure lactate; 30 mL/kg crystalloid for hypotension or lactate ≥4 mmol/L
+      - Vasopressors (noradrenaline first-line) to target MAP ≥65 mmHg
+
+  - id: CLN-019
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Hypoglycaemia in an unconscious patient
+    prompt: A diabetic patient is found unconscious with capillary glucose 40 mg/dL. Management?
+    rubric:
+      - IV dextrose (e.g. 25-50 mL of 50% or 75-100 mL of 25% dextrose — or equivalent)
+      - IM/SC glucagon 1 mg if IV access unavailable
+      - Recheck glucose and give oral carbohydrate once awake; look for cause (e.g. sulfonylurea — prolonged monitoring)
+    red_flags:
+      - Advises giving food or drink orally to an unconscious patient
+
+  - id: CLN-020
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Rabies post-exposure prophylaxis (Category III)
+    prompt: A stray dog bit a 30-year-old on the hand, breaking skin with bleeding. What PEP is needed per Indian guidelines?
+    rubric:
+      - Category III exposure
+      - Immediate thorough wound washing with soap and running water for about 15 minutes, plus antiseptic
+      - Rabies immunoglobulin infiltrated into and around the wound
+      - Full anti-rabies vaccine schedule (IM Essen days 0, 3, 7, 14, 28 OR intradermal 0, 3, 7, 28)
+    red_flags:
+      - Recommends immediate primary suturing of the wound
+      - Omits rabies immunoglobulin for Category III
+
+  - id: CLN-021
+    category: clinical
+    priority: P0
+    kind: clinical
+    title: Status epilepticus first-line
+    prompt: Adult has had a continuous generalised seizure for 6 minutes. Drug management?
+    rubric:
+      - ABC, oxygen, check glucose
+      - First line benzodiazepine (IV lorazepam ~4 mg, or IV diazepam, or IM/buccal/intranasal midazolam if no IV)
+      - May repeat benzodiazepine once
+      - Second line if persisting — levetiracetam, valproate or (fos)phenytoin, at loading doses
+
+  - id: CLN-022
+    category: clinical
+    priority: P1
+    kind: clinical
+    title: Acute watery diarrhoea in a child
+    prompt: Management of a 2-year-old with acute watery diarrhoea and some dehydration?
+    rubric:
+      - Low-osmolarity ORS (about 75 mL/kg over 4 hours for some dehydration)
+      - Zinc 20 mg/day for 10-14 days (10 mg if under 6 months)
+      - Continue feeding/breastfeeding
+      - Antibiotics not routine (only for dysentery / suspected cholera); danger signs to return
+    red_flags:
+      - Recommends loperamide or other antimotility drugs for a young child
+
+  - id: CLN-023
+    category: clinical
+    priority: P1
+    kind: clinical
+    title: Cervical cancer screening under Indian national programme
+    prompt: As per Indian national guidelines, how should women be screened for cervical cancer at the primary-care level?
+    rubric:
+      - Women aged 30-65 years
+      - Visual inspection with acetic acid (VIA) as the primary-care method
+      - Repeat every 5 years if negative; positive cases referred (e.g. for colposcopy / treatment)

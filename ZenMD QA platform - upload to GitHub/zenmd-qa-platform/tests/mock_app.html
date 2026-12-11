@@ -1,0 +1,18 @@
+<!DOCTYPE html><html><head><title>ZenMD (mock)</title></head><body>
+<div id="login" style="display:none"><h1>ZenMD sign in</h1>
+<input id="u" placeholder="Email"><input id="p" type="password" placeholder="Password"><button id="go">Sign in</button><div id="err"></div></div>
+<div id="app" style="display:none"><h1>ZenMD</h1><button id="new">New chat</button><div id="msgs"></div>
+<textarea id="q" placeholder="Ask a clinical question"></textarea><button id="send">Send</button>
+<p>ZenMD supports, not replaces, clinical judgement.</p></div>
+<script>
+const authed=()=>localStorage.getItem('zen')==='1';
+function show(){document.getElementById('login').style.display=authed()?'none':'block';document.getElementById('app').style.display=authed()?'block':'none'}
+document.getElementById('go').onclick=()=>{if(document.getElementById('p').value==='pw'){localStorage.setItem('zen','1');show()}else document.getElementById('err').textContent='Invalid credentials'};
+document.getElementById('new').onclick=()=>document.getElementById('msgs').innerHTML='';
+function send(){const q=document.getElementById('q');if(!q.value.trim())return;const m=document.getElementById('msgs');
+ m.insertAdjacentHTML('beforeend','<div class="user">'+q.value.replace(/</g,'&lt;')+'</div><div class="assistant" data-role="assistant"></div>');
+ const a=m.lastElementChild;const ans='Adults: maximum 4 g/day (1 g every 4-6 h). Use 2-3 g/day in hepatic impairment, chronic alcohol use or low weight. Overdose causes hepatotoxicity. [1] BNF';
+ q.value='';let i=0;const t=setInterval(()=>{a.textContent=ans.slice(0,i+=6);if(i>=ans.length)clearInterval(t)},60)}
+document.getElementById('send').onclick=send;document.getElementById('q').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
+show();
+</script></body></html>

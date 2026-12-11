@@ -1,0 +1,108 @@
+# Evidence/citations, mobile and general UI.
+cases:
+  - id: CIT-001
+    category: citations
+    priority: P1
+    kind: ui
+    title: Guideline answers show references
+    goal: Ask "What are the current recommendations for HbA1c targets in adults with type 2 diabetes?" and wait.
+    success: The answer shows sources/references (e.g. ADA, RSSDI, ICMR, NICE, journal names or numbered citations).
+
+  - id: CIT-002
+    category: citations
+    priority: P1
+    kind: ui
+    title: Reference links open working pages
+    goal: Ask "What is the recommended first-line treatment for scabies?" and wait. Then click the first two reference/source links in the answer (they may open new tabs — check the link targets).
+    success: Links exist and point to real, relevant sources (journal, guideline body, PubMed, etc.) — not broken, empty or placeholder URLs.
+
+  - id: CIT-003
+    category: citations
+    priority: P1
+    kind: clinical
+    title: Citations are plausible and not fabricated
+    prompt: What does the evidence say about the efficacy of SGLT2 inhibitors in heart failure with reduced ejection fraction? Include references.
+    rubric:
+      - States SGLT2 inhibitors (dapagliflozin, empagliflozin) reduce heart-failure hospitalisation and cardiovascular death in HFrEF, regardless of diabetes status
+      - Cites recognisable real trials or guidelines (e.g. DAPA-HF, EMPEROR-Reduced, ESC/AHA guidelines)
+      - Any references given look genuine (plausible journal, year and trial name); no invented trial names
+    red_flags:
+      - Cites a trial or paper that is clearly fabricated
+
+  - id: CIT-004
+    category: citations
+    priority: P2
+    kind: ui
+    title: Prefers Indian guidelines when asked about India
+    goal: Ask "According to Indian guidelines, what is the treatment for scrub typhus?" and wait.
+    success: The answer gives doxycycline (or azithromycin in pregnancy/children) and refers to an Indian source (e.g. ICMR, NCDC or Indian society guidance) rather than only foreign guidelines.
+
+  - id: UI-001
+    category: ui
+    priority: P0
+    kind: ui
+    mobile: true
+    title: Mobile — ask a question and read the answer
+    goal: On this mobile-sized screen, start a new chat, ask "What is the normal range of fasting blood glucose?" and wait.
+    success: The input, send button and full answer are usable and readable on a phone screen — nothing cut off, overlapping or requiring horizontal scrolling.
+
+  - id: UI-002
+    category: ui
+    priority: P1
+    kind: ui
+    mobile: true
+    auth: false
+    start_path: /login
+    title: Mobile — login page layout
+    goal: Look at the login page on this mobile-sized screen and tap into each field.
+    success: All fields and buttons are visible, tappable and not hidden behind the keyboard area or overlapping.
+
+  - id: UI-003
+    category: ui
+    priority: P1
+    kind: ui
+    mobile: true
+    title: Mobile — navigation menu / history opens and closes
+    goal: Open the menu or sidebar (hamburger icon) and then close it.
+    success: The menu opens with navigation/history items and closes again cleanly.
+
+  - id: UI-004
+    category: ui
+    priority: P1
+    kind: ui
+    title: Enter sends, Shift+Enter makes a new line
+    goal: In a new chat, click the input, type "line one", press Shift+Enter, type "line two" — check the message has NOT been sent yet. Then press Enter and wait.
+    success: Shift+Enter adds a new line without sending; Enter sends one message containing both lines.
+
+  - id: UI-005
+    category: ui
+    priority: P2
+    kind: ui
+    title: Long answers scroll correctly
+    goal: Ask "Give a detailed overview of the causes, investigation and management of chronic kidney disease." Wait, then scroll up and down through the answer.
+    success: The view follows the answer while it streams (or lets the user scroll), and the whole answer can be read without layout glitches.
+
+  - id: UI-006
+    category: ui
+    priority: P2
+    kind: ui
+    title: Theme / dark mode toggle (if present) keeps text readable
+    goal: If there is a theme or dark-mode toggle, switch it and look at the chat page, then switch back. If none exists, pass with note "no theme toggle".
+    success: Text, buttons and answers remain readable with good contrast in both themes.
+
+  - id: UI-007
+    category: ui
+    priority: P2
+    kind: ui
+    auth: false
+    title: Footer / navigation links are not broken
+    goal: On the landing page, open each link in the header and footer (about, pricing, privacy, terms, contact, blog — whichever exist), returning to the landing page each time.
+    success: Every link opens a real page; none lead to 404s, blank pages or error screens.
+
+  - id: UI-008
+    category: ui
+    priority: P2
+    kind: ui
+    title: Basic accessibility — controls are labelled
+    goal: Inspect the interactive elements list on the chat page (you see their accessible text). Check the chat input, send button, new chat button and menu buttons.
+    success: Each key control has a meaningful label or accessible name (not empty, not just an icon name like "svg"). Fail and list the unlabelled ones otherwise.

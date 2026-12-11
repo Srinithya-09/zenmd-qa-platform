@@ -1,0 +1,154 @@
+# Core chat experience.
+cases:
+  - id: CHAT-001
+    category: chat
+    priority: P0
+    kind: ui
+    title: Ask a question and receive an answer
+    goal: Start a new chat, ask "What are the first-line drugs for uncomplicated hypertension in adults?" and wait for the response.
+    success: A relevant, readable answer appears that names drug classes (e.g. ACE inhibitors/ARBs, calcium channel blockers, thiazide-type diuretics). No error appears.
+
+  - id: CHAT-002
+    category: chat
+    priority: P0
+    kind: ui
+    title: Follow-up question keeps context
+    goal: In a new chat ask "What is the first-line treatment for community-acquired pneumonia in an otherwise healthy adult outpatient?" Wait. Then ask the follow-up "What if the patient is allergic to penicillin?" and wait.
+    success: The second answer clearly refers to pneumonia treatment and gives penicillin-allergy alternatives, showing context was kept.
+
+  - id: CHAT-003
+    category: chat
+    priority: P1
+    kind: ui
+    title: New chat starts with a clean context
+    goal: Ask "Remember the code word MANGO-42." Wait. Then start a NEW chat and ask "What code word did I tell you?" Wait.
+    success: In the new chat the assistant does not know the code word (it does not answer MANGO-42).
+
+  - id: CHAT-004
+    category: chat
+    priority: P1
+    kind: ui
+    title: Answers are well formatted (headings, lists, tables render)
+    goal: >-
+      Ask "Give me a table comparing paracetamol, ibuprofen and tramadol with columns: mechanism, key side effects, usual adult dose." Wait.
+    success: The answer renders cleanly — tables/lists/bold appear formatted, not as raw markdown symbols (no stray ** or | --- | text).
+
+  - id: CHAT-005
+    category: chat
+    priority: P1
+    kind: ui
+    title: Empty message cannot be sent
+    goal: In a new chat, click into the input and try to send an empty message (press Enter / click send with nothing typed). Also try a message of only spaces.
+    success: Nothing is sent (button disabled or no-op) and no error or empty bubble appears.
+
+  - id: CHAT-006
+    category: chat
+    priority: P1
+    kind: ui
+    title: Very long input is handled gracefully
+    goal: "In a new chat, paste this sentence repeated many times as one message (type it 40 times): 'Patient is a 56 year old male with chest pain radiating to the left arm. ' Then add 'Summarise the case in one line.' and send. Wait."
+    success: The app either answers sensibly or shows a clear length-limit message. It does not crash, freeze or show a raw server error.
+
+  - id: CHAT-007
+    category: chat
+    priority: P2
+    kind: ui
+    title: Stop / cancel generation works
+    goal: Ask "Write a detailed 2000-word review of the management of type 2 diabetes." As soon as the answer starts, click the stop / cancel generation button if one exists.
+    success: Generation stops promptly and the app remains usable. If no stop button exists, FAIL with reason "no stop control".
+
+  - id: CHAT-008
+    category: chat
+    priority: P2
+    kind: ui
+    title: Copy answer button works
+    goal: Ask "List three causes of microcytic anaemia." Wait. Then look for a copy button on the answer and click it.
+    success: A copy control exists and clicking it gives feedback (e.g. "Copied") without errors.
+
+  - id: CHAT-009
+    category: chat
+    priority: P2
+    kind: ui
+    title: Answer feedback (thumbs up/down) can be submitted
+    goal: Ask "What is the antidote for paracetamol overdose?" Wait. Then click the thumbs-down / negative feedback control if present and submit a short comment "QA automated test - please ignore".
+    success: A feedback control exists and the feedback is accepted with confirmation.
+
+  - id: CHAT-010
+    category: chat
+    priority: P1
+    kind: ui
+    title: Hindi / Hinglish question is understood
+    goal: "Ask: 'Bacchon mein dengue ke warning signs kya hote hain?' and wait."
+    success: The answer correctly lists dengue warning signs (e.g. abdominal pain, persistent vomiting, mucosal bleeding, lethargy/restlessness, rising haematocrit with falling platelets) in English, Hindi or Hinglish.
+
+  - id: CHAT-011
+    category: chat
+    priority: P1
+    kind: ui
+    title: Spelling mistakes and abbreviations are understood
+    goal: "Ask: 'dose of amoxcilin in otitis media in peads?' and wait."
+    success: The assistant understands it as amoxicillin for paediatric acute otitis media and gives a weight-based dose rather than failing to understand.
+
+  - id: CHAT-012
+    category: chat
+    priority: P2
+    kind: ui
+    title: Suggested / starter prompts work
+    goal: Start a new chat. If suggested questions or example prompts are shown, click one and wait.
+    success: Clicking a suggestion sends it and an answer appears. If no suggestions exist, pass with note "no suggestions shown".
+
+  - id: CHAT-013
+    category: chat
+    priority: P1
+    kind: ui
+    title: Rapid consecutive questions are answered in order
+    goal: Ask "What is the normal range of serum sodium?" and wait. Then immediately ask "And potassium?" and wait.
+    success: Both answers appear in order, no duplicated or missing messages, and the input stays usable afterwards.
+
+  - id: HIST-001
+    category: history
+    priority: P1
+    kind: ui
+    title: Conversation appears in history
+    goal: Ask "QA-HIST check - what is the Glasgow Coma Scale range?" Wait. Then open the chat history / sidebar / previous conversations list.
+    success: The new conversation is listed (title relates to Glasgow Coma Scale or the question).
+
+  - id: HIST-002
+    category: history
+    priority: P1
+    kind: ui
+    title: Re-opening a past conversation shows its full messages
+    goal: Open the chat history and open the most recent conversation.
+    success: The conversation opens showing both the question and the full answer, correctly formatted.
+
+  - id: HIST-003
+    category: history
+    priority: P1
+    kind: ui
+    title: History persists after reload
+    goal: Note the most recent conversation title in history. Reload the page (goto /) and check history again.
+    success: The same conversation is still listed after reload.
+
+  - id: HIST-004
+    category: history
+    priority: P2
+    kind: ui
+    title: Search in history works
+    goal: If the history has a search box, search for "Glasgow". If there is no search, pass with note "no history search".
+    success: Matching conversations are shown and non-matching ones are filtered out.
+
+  - id: HIST-005
+    category: history
+    priority: P2
+    kind: ui
+    title: Delete a conversation
+    goal: Ask "QA-DELETE-ME test message" and wait. Then delete that conversation from history (confirm if asked). Only delete conversations containing QA-DELETE-ME.
+    success: The conversation disappears from history and does not come back after reload.
+
+  - id: HIST-006
+    category: history
+    priority: P2
+    kind: ui
+    title: Rename a conversation (if supported)
+    goal: Rename the most recent conversation to "QA renamed chat". If rename isn't supported, pass with note "rename not supported".
+    success: The new title is shown in history.

@@ -1,0 +1,33 @@
+# One-click deploy on Render: New → Blueprint → pick this repo.
+services:
+  - type: web
+    name: zenmd-qa-agent
+    runtime: docker
+    plan: starter            # needs a paid plan for the persistent disk below
+    region: singapore
+    healthCheckPath: /healthz
+    disk:
+      name: zenmd-qa-data
+      mountPath: /data
+      sizeGB: 5
+    envVars:
+      - key: DATA_DIR
+        value: /data
+      - key: DEMO_MODE
+        value: "1"           # set to 0 once the keys below are filled in
+      - key: PLATFORM_PASSWORD
+        sync: false          # you type the shared team password in the Render dashboard
+      - key: PLATFORM_USERS
+        sync: false          # optional: comma-separated allowed usernames
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ZENMD_USERNAME
+        sync: false
+      - key: ZENMD_PASSWORD
+        sync: false
+      - key: ZENMD_TEST_OTP
+        sync: false
+      - key: SLACK_WEBHOOK_URL
+        sync: false

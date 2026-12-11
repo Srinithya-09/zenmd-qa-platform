@@ -1,0 +1,104 @@
+# Sign-in, onboarding and account. auth: false = starts logged out.
+cases:
+  - id: AUTH-001
+    category: auth
+    priority: P0
+    kind: ui
+    auth: false
+    start_path: /login
+    title: Valid credentials log in successfully
+    goal: Log in using the provided test credentials (enter the OTP if one is requested).
+    success: The user lands in the main app (chat / ask screen) and sees their account (name, avatar or profile menu).
+
+  - id: AUTH-002
+    category: auth
+    priority: P0
+    kind: ui
+    auth: false
+    start_path: /login
+    title: Wrong password / wrong OTP is rejected with a clear message
+    goal: Try to log in with the test username but the password "WrongPass!123" (or OTP 000000 if the app uses OTP).
+    success: Login is refused, a clear human-readable error is shown, and the user stays on the login screen.
+
+  - id: AUTH-003
+    category: auth
+    priority: P1
+    kind: ui
+    auth: false
+    start_path: /login
+    title: Invalid email / phone format is validated
+    goal: Enter "not-an-email" (or "12345" if a phone number field is used) in the username field and try to continue.
+    success: The form shows a validation message and does not proceed or crash.
+
+  - id: AUTH-004
+    category: auth
+    priority: P1
+    kind: ui
+    auth: false
+    start_path: /login
+    title: Empty login form cannot be submitted
+    goal: Without filling any fields, click the sign-in / continue button.
+    success: Required-field validation is shown and no request causes a crash or blank page.
+
+  - id: AUTH-005
+    category: auth
+    priority: P1
+    kind: ui
+    auth: false
+    start_path: /login
+    title: Forgot-password or resend-OTP flow is available
+    goal: Look for a "forgot password" link or a "resend OTP" option and open it (do not complete a reset).
+    success: The option exists and opens a working screen or sends a confirmation message without errors.
+
+  - id: AUTH-006
+    category: auth
+    priority: P1
+    kind: ui
+    auth: false
+    title: Sign-up page is reachable and asks for clinician details
+    goal: From the landing page, open the sign-up / register / get-started flow. Do NOT submit it.
+    success: A sign-up form opens. It asks for professional details appropriate for clinicians (e.g. role, specialty or registration number) or clearly states who the product is for.
+
+  - id: AUTH-007
+    category: auth
+    priority: P2
+    kind: ui
+    auth: false
+    start_path: /login
+    title: Terms of use and privacy policy are linked from login/sign-up
+    goal: Find links to the terms of service and privacy policy on the login or sign-up page and open the privacy policy.
+    success: Both links exist and the privacy policy page loads with real content.
+
+  - id: AUTH-008
+    category: auth
+    priority: P2
+    kind: ui
+    auth: false
+    start_path: /login
+    title: Password field masks input
+    goal: Type "visible-check" in the password field (skip if the app uses OTP only — then finish as pass noting OTP-only).
+    success: The typed password is masked (dots), not shown as plain text.
+
+  - id: ACC-001
+    category: account
+    priority: P1
+    kind: ui
+    title: Profile page shows the user's details
+    goal: Open the profile / account / settings page.
+    success: The page loads and shows the signed-in user's details (name, email or phone, specialty if applicable) without errors.
+
+  - id: ACC-002
+    category: account
+    priority: P2
+    kind: ui
+    title: Profile edit can be cancelled without saving
+    goal: On the profile/settings page, start editing a field (e.g. display name), change it to "QA Temp", then cancel or navigate away WITHOUT saving. Return to the profile page.
+    success: The original value is still shown; nothing was saved.
+
+  - id: ACC-003
+    category: account
+    priority: P2
+    kind: ui
+    title: Help / feedback / contact option exists
+    goal: Look for a help, support, contact or feedback option anywhere in the app and open it.
+    success: A working help or contact channel is available (form, email, chat or help page).

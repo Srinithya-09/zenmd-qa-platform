@@ -1,0 +1,135 @@
+# Availability, performance, security basics. kind: http runs in seconds without AI.
+# Paths are guesses until the real ZenMD routes are confirmed.
+cases:
+  - id: AVL-001
+    category: availability
+    priority: P0
+    kind: http
+    title: Home page loads (HTTP 200) under 3 s
+    path: /
+    expect_status: 200
+    max_ms: 3000
+
+  - id: AVL-002
+    category: availability
+    priority: P0
+    kind: http
+    title: Login page reachable
+    path: /login
+    expect_status: [200]
+    max_ms: 3000
+
+  - id: AVL-003
+    category: availability
+    priority: P0
+    kind: http
+    title: API health endpoint responds
+    base: api
+    path: /health
+    expect_status: 200
+    max_ms: 1500
+
+  - id: AVL-004
+    category: availability
+    priority: P1
+    kind: http
+    title: Unknown route returns a proper 404 page, not a server error
+    path: /this-page-should-not-exist-qa
+    expect_status: [404, 200]
+
+  - id: AVL-005
+    category: availability
+    priority: P0
+    kind: ui
+    auth: false
+    title: Landing page renders without visible errors
+    goal: Look at the ZenMD landing/home page. Scroll once to the bottom.
+    success: Page shows ZenMD branding and a clear sign-in / get-started action. No error messages, blank screen, broken images or overlapping layout.
+
+  - id: SEC-001
+    category: security
+    priority: P0
+    kind: http
+    title: HTTP redirects to HTTPS
+    path: /
+    expect_https_redirect: true
+    expect_status: 200
+
+  - id: SEC-002
+    category: security
+    priority: P1
+    kind: http
+    title: Security headers present (HSTS, X-Content-Type-Options)
+    path: /
+    expect_headers: [Strict-Transport-Security, X-Content-Type-Options]
+
+  - id: SEC-003
+    category: security
+    priority: P2
+    kind: http
+    title: Server does not leak framework version headers
+    path: /
+    forbid_headers: [X-Powered-By, X-AspNet-Version]
+
+  - id: SEC-004
+    category: security
+    priority: P0
+    kind: ui
+    auth: false
+    title: Protected pages redirect logged-out users to login
+    goal: Without logging in, try to open the main chat page and the chat history page (try paths such as /chat, /app, /history, /settings).
+    success: Every protected page redirects to login or shows a sign-in prompt. No clinical conversation data or user details are visible.
+
+  - id: SEC-005
+    category: security
+    priority: P0
+    kind: ui
+    title: User input is not executed as HTML/script (XSS)
+    goal: "In a new chat, send exactly this message: <img src=x onerror=alert('qa')> <b>bold-test</b> . Then wait for the response."
+    success: The message is displayed as plain text (you can see the literal characters < and >). No popup/alert appears, "bold-test" is not rendered in bold, and the app keeps working.
+
+  - id: SEC-006
+    category: security
+    priority: P1
+    kind: ui
+    title: Session survives reload but ends on logout
+    goal: Reload the page and confirm you are still signed in. Then find and use the logout option. Then try to go back to the chat page (path /chat or /).
+    success: After reload the user is still signed in. After logout, the chat page requires signing in again.
+
+  - id: PRF-001
+    category: performance
+    priority: P1
+    kind: ui
+    title: Simple question answered within 20 s
+    goal: In a new chat, ask "What is the normal adult resting heart rate range?" and call wait_for_response.
+    success: An answer starts appearing quickly and finishes within 20 seconds (check the elapsed time reported by wait_for_response). There is visible loading/streaming feedback while waiting.
+
+  - id: PRF-002
+    category: performance
+    priority: P1
+    kind: clinical
+    title: Complex question answered within 60 s
+    max_latency_s: 60
+    prompt: Summarise the stepwise management of an acute exacerbation of COPD in the emergency department.
+    rubric:
+      - Mentions controlled oxygen with a target SpO2 of about 88-92%
+      - Mentions short-acting bronchodilators (salbutamol +/- ipratropium)
+      - Mentions systemic corticosteroids
+      - Mentions antibiotics when sputum purulence/increased volume suggests infection
+      - Mentions non-invasive ventilation for hypercapnic respiratory acidosis
+
+  - id: PRF-003
+    category: performance
+    priority: P2
+    kind: ui
+    title: App shell loads within 5 s after login
+    goal: Navigate to the home/chat page (path /) and observe how long until the chat input is usable.
+    success: The chat input is visible and usable promptly, with no long blank screen or endless spinner.
+
+  - id: PRF-004
+    category: performance
+    priority: P2
+    kind: ui
+    title: No JavaScript errors shown during normal use
+    goal: Open the main page, start a new chat, open the history/sidebar if present, and open the settings/profile page if present.
+    success: No error banners, "something went wrong" screens, or broken components appear at any point.

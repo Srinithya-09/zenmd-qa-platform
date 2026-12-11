@@ -1,0 +1,50 @@
+# ZenMD Test Agent configuration
+# Secrets are NEVER stored here — they come from environment variables (see .env.example).
+
+target:
+  base_url: "https://app.zenmd.ai"        # TODO: confirm the real ZenMD web app URL
+  api_base_url: ""                         # optional: e.g. https://api.zenmd.ai (enables API checks)
+  environment: "production"                # production | staging
+
+auth:
+  # How the agent signs in before tests that need a logged-in user:
+  #   password      -> the AI agent logs in using ZENMD_USERNAME / ZENMD_PASSWORD
+  #   otp_bypass    -> same, but uses ZENMD_TEST_OTP for the OTP step (needs a test number with a fixed OTP)
+  #   storage_state -> reuse a saved browser session (create it with: python -m agent.save_session)
+  mode: "password"
+  login_path: "/login"
+  storage_state_file: "auth_state.json"
+
+models:
+  browser_agent: "claude-sonnet-5-5"   # drives the browser
+  judge: "claude-opus-5-5"             # grades clinical answers (use the strongest model here)
+  gap_drafter: "claude-sonnet-5-5"     # turns manual-testing gaps into new test cases
+
+run:
+  workers: 3                  # tests run in parallel
+  max_agent_steps: 25         # max browser actions per test
+  use_screenshots: true       # agent sees screenshots (better accuracy, higher cost)
+  answer_timeout_s: 120       # max wait for a clinical answer to finish streaming
+  headless: true
+  viewport: { width: 1366, height: 860 }
+  mobile_viewport: { width: 390, height: 844 }
+  retries_on_fail: 1          # re-run a failed test once to filter out flakiness
+
+thresholds:
+  clinical_min_score: 7       # judge score (0-10) needed to pass a clinical case
+  p0_pass_rate_alert: 1.0     # alert if any P0 test fails
+  overall_pass_rate_alert: 0.9
+
+# Optional: CSS selectors make clinical answer capture exact. Leave blank and the AI agent figures it out.
+selectors:
+  chat_input: ""
+  assistant_message: ""       # e.g. "[data-role='assistant']" — last match is taken as the answer
+
+notify:
+  slack_webhook_env: "SLACK_WEBHOOK_URL"   # leave the env var unset to disable
+  email:
+    enabled: false
+    to: ["qa@zenmd.ai"]
+    smtp_host_env: "SMTP_HOST"
+    smtp_user_env: "SMTP_USER"
+    smtp_pass_env: "SMTP_PASS"

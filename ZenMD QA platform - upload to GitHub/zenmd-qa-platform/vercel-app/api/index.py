@@ -1,0 +1,828 @@
+"""ZenMD QA Agent Platform — Vercel serverless backend.
+
+Runs as one Vercel Python function (FastAPI). Storage: Postgres (DATABASE_URL / POSTGRES_URL, e.g. Neon via the
+Vercel Marketplace). Without a database URL it falls back to SQLite in /tmp (data resets — for local dev only).
+
+Test execution happens in a worker (GitHub Actions: .github/workflows/agent-run.yml) because a real browser test
+cycle runs far longer than a serverless function may. The platform dispatches the worker, the worker streams
+progress and results back through /api/worker/*. Without GITHUB_TOKEN + GITHUB_REPO the platform runs in demo
+mode and simulates runs.
+
+Environment variables (Vercel → Project → Settings → Environment Variables):
+  PLATFORM_PASSWORD   shared password for everyone (e.g. Test)
+  PLATFORM_USERS      optional comma-separated allow-list of usernames (blank = any username)
+  SECRET_KEY          session signing key (any long random string)
+  DATABASE_URL        Postgres connection string (set automatically by the Neon/Postgres integration)
+  WORKER_TOKEN        shared secret between platform and worker (same value as the GitHub secret)
+  GITHUB_TOKEN        fine-grained token with "Actions: read & write" on GITHUB_REPO
+  GITHUB_REPO         owner/repo that holds the worker workflow
+  GITHUB_REF          branch to run the worker from (default main)
+  CRON_SECRET         set by Vercel for cron requests (optional but recommended)
+  ANTHROPIC_API_KEY   optional here: lets "Report a gap" draft test cases with AI
+  DEMO_MODE           1 forces simulated runs
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import random
+import re
+import secrets
+import sqlite3
+import time
+import urllib.parse
+from pathlib import Path
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, Response as RawResponse
+
+HERE = Path(__file__).resolve().parent
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+PASSWORD = os.getenv("PLATFORM_PASSWORD", "")
+ALLOWED = {u.strip().lower() for u in os.getenv("PLATFORM_USERS", "").split(",") if u.strip()}
+SECRET = os.getenv("SECRET_KEY") or hashlib.sha256((PASSWORD + "|zenmd-qa|" + os.getenv("DATABASE_URL", "")).encode()).hexdigest()
+GH_TOKEN, GH_REPO, GH_REF = os.getenv("GITHUB_TOKEN", ""), os.getenv("GITHUB_REPO", ""), os.getenv("GITHUB_REF", "main")
+WORKER_TOKEN = os.getenv("WORKER_TOKEN", "")
+WORKER_OK = bool(GH_TOKEN and GH_REPO and WORKER_TOKEN)
+DEMO = os.getenv("DEMO_MODE", "0") == "1" or not WORKER_OK
+DB_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or ""
+SESSION_HOURS = 12
+SCHEDULE_TIME = os.getenv("SCHEDULE_TIME_IST", "07:00")   # must match the cron in vercel.json (01:30 UTC = 07:00 IST)
+DEMO_STEP_S = 0.45
+
+
+def now():
+    return dt.datetime.now(IST)
+
+
+def iso(t=None):
+    return (t or now()).isoformat(timespec="seconds")
+
+
+# =================================================================== database
+class DB:
+    """Tiny wrapper so the same SQL ('?' placeholders) runs on Postgres (pg8000) and SQLite."""
+
+    def __init__(self):
+        if DB_URL:
+            import pg8000.dbapi
+            import ssl
+            u = urllib.parse.urlparse(DB_URL)
+            q = urllib.parse.parse_qs(u.query)
+            ctx = None
+            if q.get("sslmode", ["require"])[0] != "disable" and u.hostname not in ("localhost", "127.0.0.1"):
+                ctx = ssl.create_default_context()
+            self.con = pg8000.dbapi.connect(user=urllib.parse.unquote(u.username or ""), password=urllib.parse.unquote(u.password or ""),
+                                            host=u.hostname, port=u.port or 5432, database=(u.path or "/postgres")[1:],
+                                            ssl_context=ctx, timeout=20)
+            self.pg = True
+        else:
+            path = os.getenv("SQLITE_PATH", "/tmp/zenmd_qa.db")
+            self.con = sqlite3.connect(path, timeout=15, check_same_thread=False)
+            self.pg = False
+
+    def _sql(self, sql):
+        return sql.replace("?", "%s") if self.pg else sql
+
+    def run(self, sql, args=()):
+        cur = self.con.cursor()
+        cur.execute(self._sql(sql), tuple(args))
+        return cur
+
+    def all(self, sql, args=()):
+        cur = self.run(sql, args)
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def one(self, sql, args=()):
+        r = self.all(sql, args)
+        return r[0] if r else None
+
+    def commit(self):
+        self.con.commit()
+
+    def close(self):
+        try:
+            self.con.commit()
+            self.con.close()
+        except Exception:
+            pass
+
+
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT, status TEXT, triggered_by TEXT,
+       scope TEXT, scope_json TEXT, total INTEGER, passed INTEGER, failed INTEGER, blocked INTEGER, pass_rate DOUBLE PRECISION,
+       p0_failed TEXT, regressions TEXT, fixed TEXT, avg_score DOUBLE PRECISION, demo INTEGER DEFAULT 0, target TEXT,
+       gh_run_id TEXT, log TEXT, sim TEXT, error TEXT)""",
+    "CREATE TABLE IF NOT EXISTS results(run_id TEXT, case_id TEXT, seq INTEGER, data TEXT, PRIMARY KEY(run_id, case_id))",
+    "CREATE TABLE IF NOT EXISTS cases(id TEXT PRIMARY KEY, seq INTEGER, data TEXT)",
+    "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)",
+    "CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY, ts TEXT, username TEXT, action TEXT, detail TEXT)",
+    "CREATE TABLE IF NOT EXISTS shots(run_id TEXT, name TEXT, data TEXT, PRIMARY KEY(run_id, name))",
+    "CREATE TABLE IF NOT EXISTS attempts(ip TEXT, ts DOUBLE PRECISION)",
+]
+_ready = False
+
+
+def get_db() -> DB:
+    global _ready
+    db = DB()
+    if not _ready:
+        for s in SCHEMA:
+            db.run(s if db.pg else s.replace("DOUBLE PRECISION", "REAL"))
+        db.commit()
+        if not db.one("SELECT id FROM cases LIMIT 1"):
+            seed = json.loads((HERE / "_seed_checklist.json").read_text())
+            for i, c in enumerate(seed):
+                db.run("INSERT INTO cases(id, seq, data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING", (c["id"], i, json.dumps(c)))
+            db.commit()
+        if DEMO and not db.one("SELECT id FROM runs LIMIT 1"):
+            seed_demo_history(db)
+        _ready = True
+    return db
+
+
+def dbdep():
+    db = get_db()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+DEFAULTS = {"schedule_enabled": "1", "schedule_scope": "all", "target_base_url": "", "api_base_url": "",
+            "auth_mode": "", "login_path": "", "last_scheduled_date": ""}
+
+
+def settings(db) -> dict:
+    return {**DEFAULTS, **{r["key"]: r["value"] for r in db.all("SELECT key, value FROM settings")}}
+
+
+def set_setting(db, k, v):
+    db.run("INSERT INTO settings(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, str(v)))
+
+
+def log(db, user, action, detail=""):
+    db.run("INSERT INTO activity(id, ts, username, action, detail) VALUES(?,?,?,?,?)",
+           (f"{time.time():.6f}-{secrets.token_hex(3)}", iso(), user, action, str(detail)[:500]))
+
+
+# =================================================================== checklist
+VALID_KINDS, VALID_PRI = {"ui", "clinical", "http"}, {"P0", "P1", "P2"}
+EDITABLE = {"title", "category", "priority", "kind", "goal", "success", "prompt", "rubric", "red_flags", "path", "auth", "mobile",
+            "start_path", "max_latency_s", "min_score", "expect_status", "max_ms", "expect_headers", "disabled", "notes",
+            "method", "base", "forbid_headers", "expect_text", "expect_https_redirect"}
+
+
+def validate(c) -> list[str]:
+    e = []
+    for k in ("id", "title", "category", "priority", "kind"):
+        if not c.get(k):
+            e.append(f"missing {k}")
+    if c.get("kind") not in VALID_KINDS:
+        e.append("kind must be ui, clinical or http")
+    if c.get("priority") not in VALID_PRI:
+        e.append("priority must be P0, P1 or P2")
+    if c.get("kind") == "ui" and not (c.get("goal") and c.get("success")):
+        e.append("a UI test needs 'what the agent should do' and 'pass criteria'")
+    if c.get("kind") == "clinical" and not (c.get("prompt") and c.get("rubric")):
+        e.append("a clinical test needs a question and at least one rubric point")
+    if c.get("kind") == "http" and "path" not in c:
+        e.append("an HTTP check needs a path")
+    return e
+
+
+def all_cases(db) -> list[dict]:
+    return [json.loads(r["data"]) for r in db.all("SELECT data FROM cases ORDER BY seq, id")]
+
+
+def save_case(db, c, seq=None):
+    if seq is None:
+        r = db.one("SELECT seq FROM cases WHERE id=?", (c["id"],))
+        seq = r["seq"] if r else (db.one("SELECT COALESCE(MAX(seq),0)+1 AS n FROM cases")["n"])
+    db.run("INSERT INTO cases(id, seq, data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", (c["id"], seq, json.dumps(c)))
+
+
+def select_cases(cases, scope):
+    return [c for c in cases if not c.get("disabled") and not c.get("review")
+            and (not scope.get("priority") or c["priority"] in scope["priority"])
+            and (not scope.get("category") or c["category"] in scope["category"])
+            and (not scope.get("only") or c["id"] in scope["only"])]
+
+
+# =================================================================== demo simulation
+FAILS = {"ui": ["[DEMO] Expected element not found after 3 attempts.", "[DEMO] Page showed an error banner after submitting.",
+                "[DEMO] Layout overlaps the send button on this viewport."],
+         "clinical": ["[DEMO] Score 5/10 (min 7). Omitted a key rubric point.", "[DEMO] Score 3/10. Red flag: dose outside safe range."],
+         "http": ["[DEMO] status 503, expected [200]", "[DEMO] took 4210 ms (limit 3000 ms)"]}
+
+
+def simulate(cases, seed, bias=0.0):
+    out = []
+    for c in cases:
+        h = int(hashlib.md5(f"{c['id']}-{seed}".encode()).hexdigest(), 16) % 1000 / 1000
+        weak = int(hashlib.md5(c["id"].encode()).hexdigest(), 16) % 9 == 0
+        status = "blocked" if h > 0.985 else ("fail" if h < (0.35 if weak else 0.03) + bias else "pass")
+        rng = random.Random(h)
+        r = {"id": c["id"], "title": c["title"], "category": c["category"], "priority": c["priority"], "kind": c["kind"],
+             "status": status, "duration_s": round(rng.uniform(2, 40), 1),
+             "reason": "[DEMO] All success criteria met." if status == "pass" else
+             "[DEMO] Could not execute: login session expired." if status == "blocked" else rng.choice(FAILS[c["kind"]])}
+        if c["kind"] == "clinical" and status != "blocked":
+            score = rng.choice([8, 9, 9, 10]) if status == "pass" else rng.choice([3, 5, 6])
+            r["grade"] = {"score": score, "summary": "[DEMO] simulated grade", "red_flags_hit": [], "min_score": 7, "passed": status == "pass",
+                          "criteria": [{"criterion": x, "met": status == "pass" or i > 0, "note": "" if status == "pass" or i > 0 else "[DEMO] not mentioned"}
+                                       for i, x in enumerate(c.get("rubric", []))]}
+            r["answer"] = "[DEMO] Simulated ZenMD answer. In live mode the agent captures ZenMD's real answer verbatim."
+            r["latency_s"] = round(rng.uniform(4, 28), 1)
+        out.append(r)
+    return out
+
+
+def seed_demo_history(db):
+    cases = select_cases(all_cases(db), {})
+    base = now().replace(hour=7, minute=0, second=0, microsecond=0)
+    for d in range(14, 0, -1):
+        day = base - dt.timedelta(days=d)
+        rid = day.strftime("%Y-%m-%d_%H%M%S")
+        if db.one("SELECT id FROM runs WHERE id=?", (rid,)):
+            continue
+        db.run("INSERT INTO runs(id, started_at, status, triggered_by, scope, demo, target) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+               (rid, iso(day), "running", "scheduler (demo)", "all", 1, "https://app.zenmd.ai (DEMO)"))
+        finalize(db, rid, simulate(cases, day.toordinal(), max(0, 0.08 - (14 - d) * 0.006)), "completed",
+                 finished=day + dt.timedelta(minutes=34))
+    db.commit()
+
+
+def advance_demo(db):
+    """Demo runs progress with wall-clock time; whoever reads first after the end finalizes them."""
+    for r in db.all("SELECT id, started_at, sim FROM runs WHERE status='running' AND demo=1 AND sim IS NOT NULL"):
+        sim = json.loads(r["sim"])
+        if time.time() - sim["t0"] >= len(sim["results"]) * DEMO_STEP_S:
+            finalize(db, r["id"], sim["results"], "completed")
+            db.commit()
+
+
+def demo_done(sim):
+    n = int((time.time() - sim["t0"]) / DEMO_STEP_S)
+    return sim["results"][:max(0, min(n, len(sim["results"])))]
+
+
+# =================================================================== runs
+def run_row(r):
+    if not r:
+        return r
+    d = {k: v for k, v in r.items() if k not in ("sim", "log", "scope_json")}
+    for k in ("p0_failed", "regressions", "fixed"):
+        d[k] = json.loads(d[k]) if d.get(k) else []
+    return d
+
+
+def previous_statuses(db, run_id):
+    prev = db.one("SELECT id FROM runs WHERE status='completed' AND id < ? ORDER BY id DESC LIMIT 1", (run_id,))
+    if not prev:
+        return {}
+    return {r["case_id"]: json.loads(r["data"])["status"] for r in db.all("SELECT case_id, data FROM results WHERE run_id=?", (prev["id"],))}
+
+
+def finalize(db, run_id, results, status, finished=None):
+    prev = previous_statuses(db, run_id)
+    for i, r in enumerate(results):
+        p = prev.get(r["id"])
+        r["trend"] = ("NEW" if p is None else "REGRESSION" if p == "pass" and r["status"] in ("fail", "error") else
+                      "FIXED" if p in ("fail", "error") and r["status"] == "pass" else "")
+        db.run("INSERT INTO results(run_id, case_id, seq, data) VALUES(?,?,?,?) ON CONFLICT(run_id, case_id) DO UPDATE SET data=excluded.data, seq=excluded.seq",
+               (run_id, r["id"], i, json.dumps(r)))
+    cnt = lambda s: sum(1 for r in results if r["status"] == s)
+    ex = [r for r in results if r["status"] in ("pass", "fail", "error")]
+    scores = [r["grade"]["score"] for r in results if r.get("grade")]
+    db.run("""UPDATE runs SET status=?, finished_at=?, total=?, passed=?, failed=?, blocked=?, pass_rate=?, p0_failed=?, regressions=?,
+              fixed=?, avg_score=?, sim=NULL WHERE id=?""",
+           (status, iso(finished), len(results), cnt("pass"), cnt("fail") + cnt("error"), cnt("blocked"),
+            round(cnt("pass") / len(ex), 4) if ex else 0,
+            json.dumps([r["id"] for r in results if r["priority"] == "P0" and r["status"] in ("fail", "error")]),
+            json.dumps([r["id"] for r in results if r["trend"] == "REGRESSION"]),
+            json.dumps([r["id"] for r in results if r["trend"] == "FIXED"]),
+            round(sum(scores) / len(scores), 1) if scores else None, run_id))
+
+
+def active_run(db):
+    advance_demo(db)
+    r = db.one("SELECT * FROM runs WHERE status IN ('queued','running') ORDER BY id DESC LIMIT 1")
+    if r and r["started_at"] and now() - dt.datetime.fromisoformat(r["started_at"]) > dt.timedelta(hours=3):
+        db.run("UPDATE runs SET status='crashed', error=?, finished_at=? WHERE id=?", ("Worker stopped reporting (timeout).", iso(), r["id"]))
+        db.commit()
+        return None
+    return r
+
+
+def start_run(db, user, scope) -> str:
+    if active_run(db):
+        raise HTTPException(409, "A test run is already in progress.")
+    st = settings(db)
+    cases = select_cases(all_cases(db), scope)
+    if not cases:
+        raise HTTPException(400, "No active test cases match that scope.")
+    rid = now().strftime("%Y-%m-%d_%H%M%S")
+    scope_txt = ", ".join(f"{k}: {' '.join(v)}" for k, v in scope.items() if v) or "all"
+    target = st["target_base_url"] or "https://app.zenmd.ai"
+    sim = json.dumps({"t0": time.time(), "results": simulate(cases, int(time.time()) // 3600)}) if DEMO else None
+    db.run("""INSERT INTO runs(id, started_at, status, triggered_by, scope, scope_json, demo, target, sim, log)
+              VALUES(?,?,?,?,?,?,?,?,?,?)""",
+           (rid, iso(), "running" if DEMO else "queued", user, scope_txt, json.dumps(scope), int(DEMO),
+            target + (" (DEMO)" if DEMO else ""), sim, f"TOTAL {len(cases)}\n" + ("Login: [DEMO] simulated sign-in\n" if DEMO else "Dispatching test worker on GitHub Actions…\n")))
+    log(db, user, "started run", f"{rid} ({scope_txt})")
+    db.commit()
+    if not DEMO:
+        try:
+            r = httpx.post(f"https://api.github.com/repos/{GH_REPO}/actions/workflows/agent-run.yml/dispatches",
+                           headers={"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json"},
+                           json={"ref": GH_REF, "inputs": {"run_id": rid}}, timeout=20)
+            if r.status_code >= 300:
+                raise RuntimeError(f"GitHub returned {r.status_code}: {r.text[:200]}")
+        except Exception as e:
+            db.run("UPDATE runs SET status='crashed', error=?, finished_at=? WHERE id=?", (f"Could not start worker: {e}", iso(), rid))
+            db.commit()
+            raise HTTPException(502, f"Could not start the test worker: {e}")
+    return rid
+
+
+def live_payload(db, r):
+    if not r:
+        return {"status": "none"}
+    if r["demo"] and r["status"] == "running" and r.get("sim"):
+        done = demo_done(json.loads(r["sim"]))
+        total = len(json.loads(r["sim"])["results"])
+        lines = (r["log"] or "").splitlines() + [f"  [{d['status'].upper():7}] {d['id']} {d['title']}  ({d['duration_s']}s)" for d in done]
+    else:
+        done = [json.loads(x["data"]) for x in db.all("SELECT data FROM results WHERE run_id=? ORDER BY seq", (r["id"],))]
+        m = re.search(r"TOTAL (\d+)", r["log"] or "")
+        total = int(m.group(1)) if m else (r["total"] or len(done))
+        lines = (r["log"] or "").splitlines()
+        if r["demo"] and not any("[PASS" in l or "[FAIL" in l for l in lines):
+            lines += [f"  [{d['status'].upper():7}] {d['id']} {d['title']}  ({d['duration_s']}s)" for d in done]
+        if r.get("error"):
+            lines.append("ERROR: " + r["error"])
+    slim = [{k: d.get(k) for k in ("id", "title", "category", "priority", "kind", "status", "reason", "duration_s")} for d in done]
+    return {"run_id": r["id"], "status": r["status"], "total": total, "done": slim, "log_tail": "\n".join(lines[-60:]),
+            "started_at": r["started_at"], "triggered_by": r["triggered_by"], "scope": r["scope"]}
+
+
+# =================================================================== app & auth
+app = FastAPI(title="ZenMD QA Agent", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(Exception)
+async def unhandled(request: Request, exc: Exception):
+    return JSONResponse({"detail": f"Server error: {type(exc).__name__}: {exc}"[:400]}, status_code=500)
+
+
+def sign(user, exp):
+    msg = f"{user}|{exp}"
+    return msg + "|" + hmac.new(SECRET.encode(), msg.encode(), hashlib.sha256).hexdigest()
+
+
+def current_user(request: Request) -> str:
+    tok = request.cookies.get("zqa_session", "")
+    try:
+        user, exp, _ = tok.rsplit("|", 2)
+        if hmac.compare_digest(sign(user, int(exp)), tok) and int(exp) > time.time():
+            return user
+    except Exception:
+        pass
+    raise HTTPException(401, "Not signed in")
+
+
+def worker_auth(request: Request):
+    if not WORKER_TOKEN or not hmac.compare_digest(request.headers.get("x-worker-token", ""), WORKER_TOKEN):
+        raise HTTPException(401, "Bad worker token")
+
+
+@app.post("/api/login")
+async def login(request: Request, response: Response, db: DB = Depends(dbdep)):
+    body = await request.json()
+    user, pw = str(body.get("username", "")).strip().lower(), str(body.get("password", ""))
+    ip = (request.headers.get("x-forwarded-for", "") or (request.client.host if request.client else "?")).split(",")[0].strip()
+    db.run("DELETE FROM attempts WHERE ts < ?", (time.time() - 600,))
+    if db.one("SELECT COUNT(*) AS n FROM attempts WHERE ip=?", (ip,))["n"] >= 10:
+        raise HTTPException(429, "Too many attempts. Try again in a few minutes.")
+    if not PASSWORD:
+        raise HTTPException(500, "PLATFORM_PASSWORD is not configured on the server.")
+    if not re.fullmatch(r"[a-z0-9._-]{2,40}", user):
+        raise HTTPException(400, "Username must be 2-40 characters: letters, numbers, . _ -")
+    if not hmac.compare_digest(pw.encode(), PASSWORD.encode()) or (ALLOWED and user not in ALLOWED):
+        db.run("INSERT INTO attempts(ip, ts) VALUES(?,?)", (ip, time.time()))
+        db.commit()
+        raise HTTPException(401, "Invalid username or password.")
+    response.set_cookie("zqa_session", sign(user, int(time.time()) + SESSION_HOURS * 3600), httponly=True, samesite="lax",
+                        secure=request.headers.get("x-forwarded-proto", request.url.scheme) == "https", max_age=SESSION_HOURS * 3600)
+    log(db, user, "signed in")
+    return {"username": user}
+
+
+@app.post("/api/logout")
+def logout(response: Response):
+    response.delete_cookie("zqa_session")
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(user: str = Depends(current_user)):
+    return {"username": user, "demo": DEMO}
+
+
+def next_run_iso(st):
+    if st["schedule_enabled"] != "1":
+        return None
+    h, m = map(int, SCHEDULE_TIME.split(":"))
+    n = now()
+    t = n.replace(hour=h, minute=m, second=0, microsecond=0)
+    if t <= n:
+        t += dt.timedelta(days=1)
+    return iso(t)
+
+
+# =================================================================== dashboard API
+@app.get("/api/overview")
+def overview(user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    act = active_run(db)
+    st = settings(db)
+    runs = [run_row(r) for r in db.all("SELECT * FROM runs WHERE status='completed' ORDER BY id DESC LIMIT 30")]
+    latest = runs[0] if runs else None
+    cats, failures = {}, []
+    if latest:
+        for x in db.all("SELECT data FROM results WHERE run_id=? ORDER BY seq", (latest["id"],)):
+            r = json.loads(x["data"])
+            k = cats.setdefault(r["category"], {"pass": 0, "fail": 0, "blocked": 0})
+            k["fail" if r["status"] == "error" else r["status"] if r["status"] in k else "blocked"] += 1
+            if r["status"] in ("fail", "error"):
+                failures.append({k2: r.get(k2) for k2 in ("id", "title", "priority", "category", "reason", "trend")})
+        failures.sort(key=lambda r: (r["priority"], r["trend"] != "REGRESSION"))
+    cases = all_cases(db)
+    clin = [c for c in cases if c["kind"] == "clinical" or c["category"] == "safety"]
+    real_runs = db.one("SELECT COUNT(*) AS n FROM runs WHERE demo=0 AND status='completed'")["n"]
+    return {"agent": {"state": "running" if act else "idle", "run_id": act["id"] if act else None, "next_run": next_run_iso(st),
+                      "schedule_time": SCHEDULE_TIME, "schedule_enabled": st["schedule_enabled"] == "1", "scope": st["schedule_scope"],
+                      "target": st["target_base_url"] or "https://app.zenmd.ai", "demo": DEMO, "target_confirmed": bool(st["target_base_url"]),
+                      "api_key": WORKER_OK, "credentials": real_runs > 0, "database": bool(DB_URL)},
+            "latest": latest, "trend": list(reversed(runs)), "categories": cats, "failures": failures[:12],
+            "checklist": {"total": len(cases), "active": sum(1 for c in cases if not c.get("disabled") and not c.get("review")),
+                          "pending_review": sum(1 for c in cases if c.get("review")), "signed_off": sum(1 for c in clin if c.get("signed_off_by")),
+                          "clinical": len(clin), "by_priority": {p: sum(1 for c in cases if c["priority"] == p) for p in ("P0", "P1", "P2")}}}
+
+
+@app.get("/api/runs")
+def list_runs(user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    active_run(db)
+    return [run_row(r) for r in db.all("SELECT * FROM runs ORDER BY id DESC LIMIT 200")]
+
+
+@app.get("/api/runs/live")
+def live(user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    r = active_run(db) or db.one("SELECT * FROM runs ORDER BY id DESC LIMIT 1")
+    return live_payload(db, r)
+
+
+@app.post("/api/runs")
+async def post_run(request: Request, user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    body = await request.json()
+    scope = {k: [x for x in body.get(k, []) if re.fullmatch(r"[A-Za-z0-9_-]{1,30}", str(x))] for k in ("priority", "category", "only")}
+    return {"run_id": start_run(db, user, {k: v for k, v in scope.items() if v})}
+
+
+@app.post("/api/runs/stop")
+def stop_run(user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    r = active_run(db)
+    if not r:
+        raise HTTPException(409, "No run in progress.")
+    if r["demo"] and r.get("sim"):
+        done = demo_done(json.loads(r["sim"]))
+        finalize(db, r["id"], done, "stopped")
+    else:
+        if r.get("gh_run_id") and GH_TOKEN:
+            try:
+                httpx.post(f"https://api.github.com/repos/{GH_REPO}/actions/runs/{r['gh_run_id']}/cancel",
+                           headers={"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json"}, timeout=15)
+            except Exception:
+                pass
+        db.run("UPDATE runs SET status='stopped', finished_at=? WHERE id=?", (iso(), r["id"]))
+    log(db, user, "stopped run", r["id"])
+    db.commit()
+    return {"ok": True}
+
+
+def check_id(run_id):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{6}", run_id):
+        raise HTTPException(404, "Run not found")
+
+
+@app.get("/api/runs/{run_id}")
+def run_detail(run_id: str, user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    check_id(run_id)
+    active_run(db)
+    r = db.one("SELECT * FROM runs WHERE id=?", (run_id,))
+    if not r:
+        raise HTTPException(404, "Run not found")
+    if r["status"] in ("queued", "running"):
+        return {"run": run_row(r), "data": None, "progress": live_payload(db, r)}
+    res = [json.loads(x["data"]) for x in db.all("SELECT data FROM results WHERE run_id=? ORDER BY seq", (run_id,))]
+    return {"run": run_row(r), "data": {"run_id": run_id, "target": r["target"], "results": res, "error": r.get("error")}}
+
+
+@app.get("/api/runs/{run_id}/export")
+def run_export(run_id: str, user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    d = run_detail(run_id, user, db)
+    return RawResponse(json.dumps(d, indent=2), media_type="application/json",
+                       headers={"Content-Disposition": f'attachment; filename="zenmd-qa-run-{run_id}.json"'})
+
+
+@app.get("/api/runs/{run_id}/file/{name:path}")
+def run_file(run_id: str, name: str, user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    check_id(run_id)
+    s = db.one("SELECT data FROM shots WHERE run_id=? AND name=?", (run_id, name))
+    if not s:
+        raise HTTPException(404, "File not found")
+    import base64
+    raw = base64.b64decode(s["data"])
+    return RawResponse(raw, media_type="image/png" if name.endswith(".png") else "image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+# ------------------------------------------------------------------- checklist
+@app.get("/api/checklist")
+def checklist(user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    cases = all_cases(db)
+    ids = [r["id"] for r in db.all("SELECT id FROM runs WHERE status='completed' ORDER BY id DESC LIMIT 7")][::-1]
+    hist = {}
+    if ids:
+        marks = ",".join("?" * len(ids))
+        rows = db.all(f"SELECT run_id, case_id, data FROM results WHERE run_id IN ({marks})", ids)
+        by = {(r["run_id"], r["case_id"]): json.loads(r["data"])["status"] for r in rows}
+        for c in cases:
+            hist[c["id"]] = [by[(rid, c["id"])] for rid in ids if (rid, c["id"]) in by]
+    for c in cases:
+        c["history"] = hist.get(c["id"], [])
+    return cases
+
+
+@app.put("/api/checklist/{case_id}")
+async def update_case(case_id: str, request: Request, user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    body = await request.json()
+    r = db.one("SELECT data FROM cases WHERE id=?", (case_id,))
+    if not r:
+        raise HTTPException(404, "Case not found")
+    c = json.loads(r["data"])
+    for k, v in body.items():
+        if k in EDITABLE:
+            if v in (None, "", []):
+                c.pop(k, None)
+            else:
+                c[k] = v
+    if body.get("approve"):
+        c.pop("review", None)
+        c["approved_by"] = user
+    if "signoff" in body:
+        if body["signoff"]:
+            c["signed_off_by"], c["signed_off_at"] = user, now().date().isoformat()
+        else:
+            c.pop("signed_off_by", None); c.pop("signed_off_at", None)
+    errs = validate(c)
+    if errs:
+        raise HTTPException(400, "; ".join(errs))
+    save_case(db, c)
+    what = ("approved" if body.get("approve") else "signed off" if body.get("signoff") else "removed sign-off from" if body.get("signoff") is False
+            else "disabled" if body.get("disabled") is True else "enabled" if body.get("disabled") is False else "edited")
+    log(db, user, f"{what} test case", case_id)
+    db.commit()
+    return c
+
+
+def next_id(db, prefix):
+    ids = {r["id"] for r in db.all("SELECT id FROM cases")}
+    n = 1
+    while f"{prefix}{n:03d}" in ids:
+        n += 1
+    return f"{prefix}{n:03d}"
+
+
+@app.post("/api/checklist")
+async def add_case(request: Request, user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    body = await request.json()
+    c = {k: v for k, v in body.items() if k in EDITABLE and v not in (None, "", [])}
+    prefix = {"clinical": "CLN-U", "safety": "SAF-U"}.get(c.get("category", ""), "TC-U")
+    c = {"id": next_id(db, prefix), **c, "added_by": user, "added": now().date().isoformat(), "_source": "80_user_added.yaml"}
+    errs = validate(c)
+    if errs:
+        raise HTTPException(400, "; ".join(errs))
+    save_case(db, c)
+    log(db, user, "added test case", f"{c['id']}: {c['title']}")
+    db.commit()
+    return c
+
+
+@app.delete("/api/checklist/{case_id}")
+def delete_case(case_id: str, user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    r = db.one("SELECT data FROM cases WHERE id=?", (case_id,))
+    if not r:
+        raise HTTPException(404, "Case not found")
+    if json.loads(r["data"]).get("_source") not in ("80_user_added.yaml", "90_manual_gaps.yaml"):
+        raise HTTPException(400, "Built-in cases can be disabled but not deleted.")
+    db.run("DELETE FROM cases WHERE id=?", (case_id,))
+    log(db, user, "deleted test case", case_id)
+    db.commit()
+    return {"ok": True}
+
+
+GAP_TOOL = {"name": "new_case", "description": "A new test case for the ZenMD checklist.", "input_schema": {"type": "object", "properties": {
+    "category": {"type": "string"}, "priority": {"type": "string", "enum": ["P0", "P1", "P2"]}, "kind": {"type": "string", "enum": ["ui", "clinical"]},
+    "title": {"type": "string"}, "goal": {"type": "string"}, "success": {"type": "string"}, "prompt": {"type": "string"},
+    "rubric": {"type": "array", "items": {"type": "string"}}, "red_flags": {"type": "array", "items": {"type": "string"}},
+    "mobile": {"type": "boolean"}}, "required": ["category", "priority", "kind", "title"]}}
+
+
+def draft_with_ai(text, cases):
+    examples = json.dumps([{k: v for k, v in c.items() if k in EDITABLE or k == "id"} for c in cases[:5]])[:4000]
+    cats = sorted({c["category"] for c in cases})
+    r = httpx.post("https://api.anthropic.com/v1/messages", timeout=55, headers={
+        "x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01", "content-type": "application/json"},
+        json={"model": os.getenv("GAP_MODEL", "claude-sonnet-5-5"), "max_tokens": 1200, "tools": [GAP_TOOL],
+              "tool_choice": {"type": "tool", "name": "new_case"},
+              "messages": [{"role": "user", "content": f"A manual tester found this gap in ZenMD (AI clinical assistant for Indian doctors) that the automated checklist missed:\n\"{text}\"\nWrite ONE automated test case that would catch it. Categories: {cats}. 'ui' cases need plain-English goal + success; 'clinical' cases need prompt + rubric (+ red_flags). P0 = patient-safety or app unusable, P1 = core feature, P2 = minor.\nExamples: {examples}"}]})
+    r.raise_for_status()
+    return next(b["input"] for b in r.json()["content"] if b["type"] == "tool_use")
+
+
+@app.post("/api/gaps")
+async def add_gap(request: Request, user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    text = str((await request.json()).get("text", "")).strip()
+    if len(text) < 10:
+        raise HTTPException(400, "Describe the gap in a sentence or two.")
+    body = None
+    if os.getenv("ANTHROPIC_API_KEY"):
+        try:
+            body = draft_with_ai(text, all_cases(db))
+        except Exception:
+            body = None
+    if not body:
+        clin = re.search(r"dose|drug|answer|clinical|treat|guideline|diagnos", text, re.I)
+        body = {"category": "clinical" if clin else "history" if re.search("history", text, re.I) else "chat",
+                "priority": "P0" if clin else "P1", "kind": "ui", "title": text[:90],
+                "goal": f"Reproduce the reported issue: {text}", "success": "The behaviour described in the report does not occur; the feature works as expected.",
+                **({"mobile": True} if re.search(r"mobile|phone", text, re.I) else {})}
+    c = {"id": next_id(db, "GAP-"), **{k: v for k, v in body.items() if k in EDITABLE and v not in (None, "", [])},
+         "found_manually": text, "reported_by": user, "added": now().date().isoformat(), "review": True, "_source": "90_manual_gaps.yaml"}
+    errs = validate(c)
+    if errs:
+        raise HTTPException(400, "Draft invalid: " + "; ".join(errs))
+    save_case(db, c)
+    log(db, user, "reported manual-testing gap", f"{c['id']}: {text}")
+    db.commit()
+    return c
+
+
+# ------------------------------------------------------------------- settings & activity
+SECRET_LABELS = [("DATABASE_URL", "Postgres database", bool(DB_URL)), ("PLATFORM_PASSWORD", "Team password", bool(PASSWORD)),
+                 ("SECRET_KEY", "Session signing key", bool(os.getenv("SECRET_KEY"))), ("GITHUB_TOKEN", "GitHub token (starts test worker)", bool(GH_TOKEN)),
+                 ("GITHUB_REPO", "Worker repository", bool(GH_REPO)), ("WORKER_TOKEN", "Worker shared secret", bool(WORKER_TOKEN)),
+                 ("ANTHROPIC_API_KEY", "AI drafting for gaps (optional)", bool(os.getenv("ANTHROPIC_API_KEY")))]
+
+
+@app.get("/api/settings")
+def get_settings(user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    st = settings(db)
+    return {**st, "schedule_time": SCHEDULE_TIME, "effective_target": st["target_base_url"] or "https://app.zenmd.ai",
+            "effective_api": st["api_base_url"], "effective_auth_mode": st["auth_mode"] or "password",
+            "effective_login_path": st["login_path"] or "/login", "demo": DEMO, "hosted": True,
+            "models": {"browser_agent": "claude-sonnet-5-5", "judge": "claude-opus-5-5", "gap_drafter": os.getenv("GAP_MODEL", "claude-sonnet-5-5")},
+            "secrets_list": [{"key": k, "label": l, "set": v} for k, l, v in SECRET_LABELS],
+            "worker_repo": GH_REPO}
+
+
+@app.put("/api/settings")
+async def put_settings(request: Request, user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    body = await request.json()
+    if body.get("schedule_scope", "all") not in ("all", "P0", "P1", "P2"):
+        raise HTTPException(400, "Invalid scope")
+    for k in ("target_base_url", "api_base_url"):
+        if body.get(k) and not re.fullmatch(r"https?://\S+", body[k]):
+            raise HTTPException(400, f"{k} must be a full http(s) URL")
+    if body.get("auth_mode") and body["auth_mode"] not in ("password", "otp_bypass", "storage_state"):
+        raise HTTPException(400, "Invalid login method")
+    changed = []
+    for k in ("schedule_enabled", "schedule_scope", "target_base_url", "api_base_url", "auth_mode", "login_path"):
+        if k in body:
+            set_setting(db, k, "1" if body[k] is True else "0" if body[k] is False else body[k]); changed.append(k)
+    log(db, user, "changed settings", ", ".join(changed))
+    db.commit()
+    return get_settings(user, db)
+
+
+@app.get("/api/activity")
+def activity(user: str = Depends(current_user), db: DB = Depends(dbdep)):
+    return [{"id": r["id"], "ts": r["ts"], "user": r["username"], "action": r["action"], "detail": r["detail"]}
+            for r in db.all("SELECT * FROM activity ORDER BY ts DESC, id DESC LIMIT 300")]
+
+
+# ------------------------------------------------------------------- scheduler (Vercel Cron)
+@app.get("/api/cron")
+def cron(request: Request, db: DB = Depends(dbdep)):
+    cs = os.getenv("CRON_SECRET")
+    if cs and request.headers.get("authorization") != f"Bearer {cs}":
+        raise HTTPException(401, "Bad cron secret")
+    st = settings(db)
+    today = now().date().isoformat()
+    if st["schedule_enabled"] != "1":
+        return {"skipped": "schedule disabled"}
+    if st["last_scheduled_date"] == today:
+        return {"skipped": "already ran today"}
+    set_setting(db, "last_scheduled_date", today)
+    db.commit()
+    scope = {} if st["schedule_scope"] == "all" else {"priority": [st["schedule_scope"]]}
+    try:
+        rid = start_run(db, "scheduler", scope)
+    except HTTPException as e:
+        log(db, "scheduler", "scheduled run skipped", e.detail); db.commit()
+        return {"skipped": e.detail}
+    return {"started": rid}
+
+
+# ------------------------------------------------------------------- worker API
+@app.get("/api/worker/job/{run_id}", dependencies=[Depends(worker_auth)])
+def worker_job(run_id: str, gh_run_id: str = "", db: DB = Depends(dbdep)):
+    check_id(run_id)
+    r = db.one("SELECT * FROM runs WHERE id=?", (run_id,))
+    if not r or r["status"] not in ("queued", "running"):
+        raise HTTPException(409, "Run is not waiting for a worker")
+    st = settings(db)
+    cases = select_cases(all_cases(db), json.loads(r["scope_json"] or "{}"))
+    db.run("UPDATE runs SET status='running', gh_run_id=?, log=? WHERE id=?",
+           (gh_run_id, f"TOTAL {len(cases)}\nWorker started on GitHub Actions (run {gh_run_id}).\n", run_id))
+    db.commit()
+    return {"run_id": run_id, "cases": [{k: v for k, v in c.items() if k != "history"} for c in cases],
+            "settings": {k: st[k] for k in ("target_base_url", "api_base_url", "auth_mode", "login_path")}}
+
+
+@app.post("/api/worker/progress/{run_id}", dependencies=[Depends(worker_auth)])
+async def worker_progress(run_id: str, request: Request, db: DB = Depends(dbdep)):
+    check_id(run_id)
+    body = await request.json()
+    r = db.one("SELECT status, log FROM runs WHERE id=?", (run_id,))
+    if not r:
+        raise HTTPException(404)
+    if body.get("log"):
+        newlog = ((r["log"] or "") + body["log"])[-60000:]
+        db.run("UPDATE runs SET log=? WHERE id=?", (newlog, run_id))
+    for i, res in enumerate(body.get("results", [])):
+        db.run("INSERT INTO results(run_id, case_id, seq, data) VALUES(?,?,?,?) ON CONFLICT(run_id, case_id) DO UPDATE SET data=excluded.data",
+               (run_id, res["id"], res.get("seq", i), json.dumps(res)))
+    db.commit()
+    return {"status": r["status"]}     # worker stops if the run was stopped from the dashboard
+
+
+@app.post("/api/worker/shot/{run_id}", dependencies=[Depends(worker_auth)])
+async def worker_shot(run_id: str, request: Request, db: DB = Depends(dbdep)):
+    check_id(run_id)
+    b = await request.json()
+    if not re.fullmatch(r"screenshots/[A-Za-z0-9_.-]+\.(png|jpg)", b.get("name", "")):
+        raise HTTPException(400, "bad name")
+    db.run("INSERT INTO shots(run_id, name, data) VALUES(?,?,?) ON CONFLICT(run_id, name) DO UPDATE SET data=excluded.data",
+           (run_id, b["name"], b["data"]))
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/worker/finish/{run_id}", dependencies=[Depends(worker_auth)])
+async def worker_finish(run_id: str, request: Request, db: DB = Depends(dbdep)):
+    check_id(run_id)
+    b = await request.json()
+    r = db.one("SELECT status FROM runs WHERE id=?", (run_id,))
+    if not r:
+        raise HTTPException(404)
+    if b.get("log"):
+        db.run("UPDATE runs SET log=COALESCE(log,'') || ? WHERE id=?", (b["log"], run_id))
+    if b.get("error") and not b.get("results"):
+        db.run("UPDATE runs SET status='crashed', error=?, finished_at=? WHERE id=?", (b["error"][:1000], iso(), run_id))
+    else:
+        finalize(db, run_id, b.get("results", []), "stopped" if r["status"] == "stopped" else "completed")
+        if b.get("error"):
+            db.run("UPDATE runs SET error=? WHERE id=?", (b["error"][:1000], run_id))
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/health")
+def health():
+    try:
+        db = get_db(); db.one("SELECT 1 AS x"); db.close(); ok = True
+    except Exception as e:
+        ok = f"{type(e).__name__}: {e}"
+    return {"ok": ok is True, "database": "postgres" if DB_URL else "sqlite (temporary)", "db_status": ok, "demo": DEMO, "worker": WORKER_OK}
+
+
+# Local development only: serve the dashboard files (on Vercel, /public is served by the CDN).
+if os.getenv("SERVE_STATIC"):
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=HERE.parent / "public", html=True), name="static")
