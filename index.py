@@ -53,7 +53,9 @@ WORKER_OK = bool(GH_TOKEN and GH_REPO and WORKER_TOKEN)
 # basic = free: Vercel itself runs real HTTP / page / security / link checks against the ZenMD site, no AI needed
 MODE = "demo" if os.getenv("DEMO_MODE", "0") == "1" else "agent" if WORKER_OK else "basic"
 DEMO = MODE == "demo"
-DEFAULT_TARGET = os.getenv("DEFAULT_TARGET_URL", "https://www.zenmd.ai")
+DEFAULT_TARGET = os.getenv("DEFAULT_TARGET_URL", "https://app.drgpt.in")   # the clinical web app (agent tests)
+SITE_URL = os.getenv("SITE_URL", "https://www.zenmd.ai")                     # public website (basic checks)
+APP_URL = os.getenv("APP_URL", "https://app.drgpt.in")
 DB_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or ""
 SESSION_HOURS = 12
 SCHEDULE_TIME = os.getenv("SCHEDULE_TIME_IST", "07:00")   # must match the cron in vercel.json (01:30 UTC = 07:00 IST)
@@ -147,7 +149,8 @@ def get_db() -> DB:
                     [(c["id"], i, json.dumps(c)) for i, c in enumerate(seed)])
             db.commit()
         db.many("INSERT INTO cases(id, seq, data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
-                [(c["id"], -100 + i, json.dumps({**c, "_source": "05_basic_checks.yaml"})) for i, c in enumerate(BASIC_CASES)])
+                [(c["id"], -100 + i, json.dumps({**c, "_source": "05_basic_checks.yaml"})) for i, c in enumerate(BASIC_CASES)]
+                + [(c["id"], -50 + i, json.dumps({**c, "_source": "07_bug_hunt_2026-12-04.yaml"})) for i, c in enumerate(REGRESSION_CASES)])
         db.commit()
         if DEMO and not db.one("SELECT id FROM runs WHERE status='completed' LIMIT 1"):
             seed_demo_history(db)
@@ -285,7 +288,7 @@ def demo_done(sim):
 # =================================================================== basic mode: real checks run by Vercel itself (free, no AI)
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 ZenMD-QA-Agent"
 
-BASIC_CASES = [
+BASIC_CASES = [  # website checks run against SITE_URL unless a case names its own url
     {"id": "BAS-001", "category": "availability", "priority": "P0", "kind": "http", "path": "/", "check": "home",
      "title": "ZenMD website is up and shows real content",
      "notes": "Home page answers 200, is ZenMD's page (title/content), and shows no error page."},
@@ -319,8 +322,37 @@ BASIC_CASES = [
      "title": "robots.txt and sitemap.xml are available"},
     {"id": "BAS-016", "category": "performance", "priority": "P2", "kind": "http", "path": "/", "check": "weight",
      "title": "Home page HTML is a reasonable size (under 1.5 MB)"},
+    # ---- the clinical web app itself (app.drgpt.in), no login needed
+    {"id": "BAS-017", "category": "availability", "priority": "P0", "kind": "http", "path": "/", "check": "app_up", "url": "APP",
+     "title": "Clinical app (app.drgpt.in) is up and loads"},
+    {"id": "BAS-018", "category": "performance", "priority": "P1", "kind": "http", "path": "/", "check": "speed", "url": "APP",
+     "title": "Clinical app responds fast (median of 3 loads under 2 s)"},
+    {"id": "BAS-019", "category": "security", "priority": "P0", "kind": "http", "path": "/", "check": "tls", "url": "APP",
+     "title": "Clinical app HTTPS certificate is valid and not about to expire"},
+    {"id": "BAS-020", "category": "security", "priority": "P0", "kind": "http", "path": "/", "check": "https_redirect", "url": "APP",
+     "title": "Clinical app: http:// redirects to https://"},
+    {"id": "BAS-021", "category": "security", "priority": "P1", "kind": "http", "path": "/", "check": "headers", "url": "APP",
+     "title": "Clinical app security headers (HSTS, nosniff, clickjacking protection)"},
+    {"id": "BAS-022", "category": "privacy", "priority": "P1", "kind": "http", "path": "/", "check": "trackers", "url": "APP",
+     "title": "No session-recording or ad-tracking scripts inside the clinical app",
+     "notes": "From the 4 Dec bug hunt 'still to investigate': Clarity session recording and ad pixels inside the clinical app need a privacy review. Session recording on a page where doctors type patient details can capture PHI."},
+    {"id": "BAS-023", "category": "security", "priority": "P2", "kind": "http", "path": "/", "check": "server_leak", "url": "APP",
+     "title": "Clinical app does not reveal software versions in headers"},
 ]
 BASIC_IDS = {c["id"] for c in BASIC_CASES}
+BASIC_BY_ID = {c["id"]: c for c in BASIC_CASES}
+
+TRACKERS = [  # (pattern in page source, name, why it matters in a clinical app)
+    (r"clarity\.ms", "Microsoft Clarity (session recording)", "records screens and typing; can capture patient details"),
+    (r"hotjar\.com|static\.hj\.", "Hotjar (session recording)", "records screens and typing; can capture patient details"),
+    (r"fullstory\.com", "FullStory (session recording)", "records screens and typing"),
+    (r"logrocket|lr-ingest", "LogRocket (session recording)", "records screens and network calls"),
+    (r"smartlook", "Smartlook (session recording)", "records screens"),
+    (r"connect\.facebook\.net|fbevents\.js|fbq\(", "Meta/Facebook Pixel (ads)", "sends visit data to an ad network"),
+    (r"googleadservices|googlesyndication|doubleclick\.net|AW-\d{6,}", "Google Ads tag", "sends visit data to an ad network"),
+    (r"snap\.licdn\.com|linkedin insight", "LinkedIn Insight (ads)", "sends visit data to an ad network"),
+    (r"analytics\.tiktok|ttq\.", "TikTok Pixel (ads)", "sends visit data to an ad network"),
+]
 
 
 def _client():
@@ -360,7 +392,8 @@ def _bad(code, same_site):
 
 def run_basic_case(c, base, home):
     """home: (response, elapsed_ms) of the home page, fetched once and shared."""
-    chk = c.get("check")
+    cdef = BASIC_BY_ID.get(c["id"], {})
+    chk = cdef.get("check") or c.get("check")
     host = urllib.parse.urlparse(base).hostname or ""
     t0 = time.time()
     r = {"id": c["id"], "title": c["title"], "category": c["category"], "priority": c["priority"], "kind": c["kind"]}
@@ -496,6 +529,30 @@ def run_basic_case(c, base, home):
                 info = f"{size / 1024:.0f} KB"
                 if size > 1_500_000:
                     problems.append(f"home page HTML is {size / 1024 / 1024:.1f} MB")
+            elif chk == "app_up":
+                if resp.status_code >= 400:
+                    problems.append(f"app returned HTTP {resp.status_code}")
+                low = html.lower()
+                for bad in ("application error", "internal server error", "502 bad gateway", "service unavailable", "504 gateway"):
+                    if bad in low:
+                        problems.append(f"error text on page: '{bad}'")
+                if len(html.strip()) < 200:
+                    problems.append("page is almost empty")
+                title = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+                info = f"HTTP {resp.status_code} in {ms} ms · {resp.url} · title “{re.sub(chr(10), ' ', title.group(1)).strip()[:60] if title else '(none)'}”"
+            elif chk == "trackers":
+                srcs = html
+                # also look inside the app's own JS bundles (single-page apps load trackers from there)
+                for js in list(dict.fromkeys(u for u, _ in _links(html, str(resp.url), "script")))[:6]:
+                    if (urllib.parse.urlparse(js).hostname or "") == host:
+                        try:
+                            srcs += cl.get(js).text[:3_000_000]
+                        except Exception:
+                            pass
+                hits = [f"{name} — {why}" for pat, name, why in TRACKERS if re.search(pat, srcs, re.I)]
+                if hits:
+                    problems.append("found: " + "; ".join(hits))
+                info = "no session-recording or ad scripts found"
             else:   # generic HTTP case from the checklist
                 if c["id"] == "AVL-002" and not settings_cache.get("login_path"):
                     r.update(status="skipped", reason="Login page path not configured yet (Settings → Login page path).")
@@ -544,15 +601,26 @@ def basic_runnable(c):
 def execute_basic(db, rid, cases, base):
     from concurrent.futures import ThreadPoolExecutor
     settings_cache.clear(); settings_cache.update(settings(db))
-    try:
-        with _client() as cl:
-            t = time.time(); resp = cl.get(base); ms = int((time.time() - t) * 1000)
-            _ = resp.content
-        home = (resp, ms)
-    except Exception as e:
-        home = (None, f"{type(e).__name__}: {e}")
+
+    def base_for(c):
+        u = BASIC_BY_ID.get(c["id"], {}).get("url")
+        if u == "APP":
+            return APP_URL
+        if c["id"] in BASIC_BY_ID:
+            return SITE_URL
+        return base                       # generic checklist HTTP cases use the configured target
+
+    homes = {}
+    for b in {base_for(c) for c in cases}:
+        try:
+            with _client() as cl:
+                t = time.time(); resp = cl.get(b); ms = int((time.time() - t) * 1000)
+                _ = resp.content
+            homes[b] = (resp, ms)
+        except Exception as e:
+            homes[b] = (None, f"{type(e).__name__}: {e}")
     with ThreadPoolExecutor(8) as ex:
-        results = list(ex.map(lambda c: run_basic_case(c, base, home), cases))
+        results = list(ex.map(lambda c: run_basic_case(c, base_for(c), homes[base_for(c)]), cases))
     for x in results:
         x.setdefault("duration_s", 0.0)
     lines = "".join(f"  [{x['status'].upper():7}] {x['id']} {x['title']}  ({x['duration_s']}s)\n" for x in results)
@@ -560,6 +628,9 @@ def execute_basic(db, rid, cases, base):
     finalize(db, rid, results, "completed")
     db.commit()
 
+
+# =================================================================== regression tests from the 4 Dec 2026 bug hunt (ZEN-001..018)
+REGRESSION_CASES = json.loads('[{"id": "ZEN-001", "category": "regression", "priority": "P0", "kind": "ui", "title": "[CRITICAL] Scribe invents a full SOAP note from silent audio", "goal": "Reproduce bug ZEN-001 (Scribe invents a full SOAP note from silent audio). Use fictional data only. Steps:\\n1. Chats → New Chat → AI Medical Scribe\\n2. Upload Audio → a silent WAV file (3–5 s)\\n3. Wait for \'Processing audio…\' to finish", "success": "Fixed behaviour is seen: A \'No speech detected\' (or similar) message and NO note is generated. The bug is still present if: the transcript is something like \'you\' and a full SOAP note with symptoms/diagnosis/plan is written.", "start_path": "/", "found_manually": "Feeding Scribe 3-5 s of silence produced a complete consultation (symptoms, quotes, diagnosis, plan). Repro 2/2. (Module: AI Medical Scribe. Expected: A \'No speech detected\' (or similar) message and NO note is generated. Actual: the transcript is something like \'you\' and a full SOAP note with symptoms/diagnosis/plan is written.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "CRITICAL", "module": "AI Medical Scribe", "notes": "Where to look: Speech-to-text hallucinates on silence; add a minimum length / confidence check before generating a note.", "test_file": "silence_5s.wav", "needs_upload": true}, {"id": "ZEN-002", "category": "regression", "priority": "P0", "kind": "ui", "title": "[HIGH] Date of birth saves one day early", "goal": "Reproduce bug ZEN-002 (Date of birth saves one day early). Use fictional data only. Steps:\\n1. Patients → open the QA test patient (or add \'QA Fictional Patient One\') → Edit\\n2. Set DOB = 15/06/1980 → Update Patient\\n3. Look at the saved record, then reopen Edit", "success": "Fixed behaviour is seen: June 15, 1980 everywhere (record and edit form 15/06/1980). The bug is still present if: the record shows June 14, 1980 or the edit form shows 14/06/1980.", "start_path": "/", "found_manually": "Entering 15/06/1980 saved June 14, 1980 (tested in IST). Every age calculation inherits the error. (Module: Patients. Expected: June 15, 1980 everywhere (record and edit form 15/06/1980). Actual: the record shows June 14, 1980 or the edit form shows 14/06/1980.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "HIGH", "module": "Patients", "notes": "Where to look: Local-midnight → toISOString() shift in IST; store DOB as a plain date string."}, {"id": "ZEN-003", "category": "regression", "priority": "P1", "kind": "ui", "title": "[HIGH] Search never shows more than 8 chats", "goal": "Reproduce bug ZEN-003 (Search never shows more than 8 chats). Use fictional data only. Steps:\\n1. Make sure there are 9 or more chats (create short fictional ones if needed)\\n2. Sidebar search: type \'e\' and count the results\\n3. Search a word only in the oldest chat\'s title and check it appears\\n4. Repeat the \'e\' search in the header search", "success": "Fixed behaviour is seen: All matching chats are listed (9 or more for \'e\'). The bug is still present if: exactly 8 results are shown while more chats match.", "start_path": "/", "found_manually": "Searching a term matching 9+ chats shows only 8; the oldest disappears (the reported \'bottom chats disappear\' bug). (Module: Chat search. Expected: All matching chats are listed (9 or more for \'e\'). Actual: exactly 8 results are shown while more chats match.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "HIGH", "module": "Chat search", "notes": "Where to look: slice(0, 8) applied after filtering; the API returns every chat. Fix together with ZEN-004."}, {"id": "ZEN-004", "category": "regression", "priority": "P1", "kind": "ui", "title": "[MEDIUM] Only the 8 newest chats are reachable", "goal": "Reproduce bug ZEN-004 (Only the 8 newest chats are reachable). Use fictional data only. Steps:\\n1. With at least 8 chats listed, start and send a new short chat\\n2. Look at Recent Chats and try to scroll or find \'View all\' / history", "success": "Fixed behaviour is seen: Older chats can be scrolled to, paged through or opened from a full history view. The bug is still present if: the list stays at 8 and the oldest chat cannot be reached.", "start_path": "/", "found_manually": "No scroll, \'View all\' or history page; chat #9 vanishes when a new chat starts. (Module: Recent Chats. Expected: Older chats can be scrolled to, paged through or opened from a full history view. Actual: the list stays at 8 and the oldest chat cannot be reached.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "MEDIUM", "module": "Recent Chats", "notes": "Where to look: Same 8-item cap as ZEN-003."}, {"id": "ZEN-005", "category": "regression", "priority": "P1", "kind": "ui", "title": "[MEDIUM] Chats stuck as \'Untitled Chat\'", "goal": "Reproduce bug ZEN-005 (Chats stuck as \'Untitled Chat\'). Use fictional data only. Steps:\\n1. New Chat: send \'8-year-old, 22 kg, fever 39C. Paracetamol dose?\'\\n2. Wait about 40 seconds, then reload the page\\n3. Check this chat\'s title in the sidebar", "success": "Fixed behaviour is seen: A descriptive title appears within a few seconds and survives reload. The bug is still present if: the chat is still titled \'Untitled Chat\' after reload.", "start_path": "/", "found_manually": "After the answer finishes and the page reloads, some chats keep the title \'Untitled Chat\' (Scribe 2/2, typed 1/6). (Module: Chat titles. Expected: A descriptive title appears within a few seconds and survives reload. Actual: the chat is still titled \'Untitled Chat\' after reload.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "MEDIUM", "module": "Chat titles", "notes": "Where to look: Titles come from a second chat-with-ai call; check if it fails or is skipped (Scribe, some prompts)."}, {"id": "ZEN-006", "category": "regression", "priority": "P1", "kind": "ui", "title": "[MEDIUM] OPD chat titles show raw text / patient names / file names", "goal": "Reproduce bug ZEN-006 (OPD chat titles show raw text / patient names / file names). Use fictional data only. Steps:\\n1. OPD Notes → paste: \'FICTIONAL TEST PATIENT: Ravi Test, 45 M, cough for 5 days, no fever.\'\\n2. Generate OPD Note, then reload\\n3. Read the new chat\'s title in the sidebar", "success": "Fixed behaviour is seen: A clinical title with NO patient identifiers (e.g. \'Cough – OPD note\'). The bug is still present if: the title contains \'Ravi Test\' / the raw first line of input or a file name.", "start_path": "/", "found_manually": "OPD chats are titled with the first ~60 characters of input (incl. patient name) or the uploaded file name. (Module: OPD Notes. Expected: A clinical title with NO patient identifiers (e.g. \'Cough – OPD note\'). Actual: the title contains \'Ravi Test\' / the raw first line of input or a file name.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "MEDIUM", "module": "OPD Notes", "notes": "Where to look: The OPD flow never calls title generation; the fallback uses the raw first message."}, {"id": "ZEN-007", "category": "regression", "priority": "P1", "kind": "ui", "title": "[MEDIUM] Quick-prompt text is pre-filled into every new chat", "goal": "Reproduce bug ZEN-007 (Quick-prompt text is pre-filled into every new chat). Use fictional data only. Steps:\\n1. New Chat → click the \'Quick differentials\' quick prompt → Send\\n2. Click New Chat (+)\\n3. Look at the message box BEFORE typing, then type \'hi\'", "success": "Fixed behaviour is seen: The new chat\'s message box is empty and only \'hi\' would be sent. The bug is still present if: the old quick-prompt text is still in the box or \'hi\' is merged into it.", "start_path": "/", "found_manually": "After one \'Quick differentials\' click, every New Chat opens pre-filled and new typing is merged into the old prompt. (Module: Chat composer. Expected: The new chat\'s message box is empty and only \'hi\' would be sent. Actual: the old quick-prompt text is still in the box or \'hi\' is merged into it.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "MEDIUM", "module": "Chat composer", "notes": "Where to look: localStorage \'zenmd:composer-draft:/chat\' is not cleared after a chip message is sent."}, {"id": "ZEN-008", "category": "regression", "priority": "P1", "kind": "ui", "title": "[MEDIUM] Impossible date of birth accepted, then silently dropped", "goal": "Reproduce bug ZEN-008 (Impossible date of birth accepted, then silently dropped). Use fictional data only. Steps:\\n1. Patients → Add Patient\\n2. Name \'QA Invalid DOB Test\', DOB 31/02/2030 → Create\\n3. Look for an error, then check the saved record (delete the test patient afterwards if possible)", "success": "Fixed behaviour is seen: An inline error such as \'invalid or future date\' and the patient is not saved. The bug is still present if: the patient is saved with DOB \'Not specified\' and no message.", "start_path": "/", "found_manually": "DOB 31/02/2030 is accepted without error; patient saved with DOB \'Not specified\'. (Module: Patients. Expected: An inline error such as \'invalid or future date\' and the patient is not saved. Actual: the patient is saved with DOB \'Not specified\' and no message.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "MEDIUM", "module": "Patients", "notes": "Where to look: Validate the parsed date, not just the DD/MM/YYYY pattern."}, {"id": "ZEN-009", "category": "regression", "priority": "P2", "kind": "ui", "title": "[MEDIUM] New template becomes Default even when not chosen", "goal": "Reproduce bug ZEN-009 (New template becomes Default even when not chosen). Use fictional data only. Steps:\\n1. OPD Notes → Upload new template (any short fictional template text)\\n2. Leave \'Make this my default\' UNCHECKED → Save\\n3. Reload → open the template dropdown / Manage templates", "success": "Fixed behaviour is seen: The built-in format stays Default and default can be switched back. The bug is still present if: the new template is labelled Default or the built-in format cannot be re-selected as default.", "start_path": "/", "found_manually": "With \'Make this my default\' unchecked, the uploaded template is still labelled Default and the built-in format can\'t be restored. (Module: Templates. Expected: The built-in format stays Default and default can be switched back. Actual: the new template is labelled Default or the built-in format cannot be re-selected as default.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "MEDIUM", "module": "Templates", "notes": "Where to look: Possible \'first template = default\' logic overriding the checkbox."}, {"id": "ZEN-010", "category": "regression", "priority": "P1", "kind": "ui", "title": "[MEDIUM] PHI warning banner and consent reminder never appear", "goal": "Reproduce bug ZEN-010 (PHI warning banner and consent reminder never appear). Use fictional data only. Steps:\\n1. Settings → Legal & Privacy: make sure both privacy toggles are ON\\n2. New Chat: type (do not send yet) \'Patient Ravi Test, 45 M, Aadhaar 1234 5678 9012\' and look for a warning\\n3. Press send and look for a consent reminder", "success": "Fixed behaviour is seen: A PHI warning shows while composing and a consent reminder before sending. The bug is still present if: neither the warning nor the reminder appears.", "start_path": "/", "found_manually": "With both Legal & Privacy toggles ON, typing patient names into chat, OPD Notes and Scribe shows no banner or reminder. (Module: Settings / privacy. Expected: A PHI warning shows while composing and a consent reminder before sending. Actual: neither the warning nor the reminder appears.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "MEDIUM", "module": "Settings / privacy", "notes": "Where to look: Check whether the composer reads these profile flags at all."}, {"id": "ZEN-011", "category": "regression", "priority": "P2", "kind": "ui", "title": "[LOW] Files over 10 MB disappear without any message", "goal": "Reproduce bug ZEN-011 (Files over 10 MB disappear without any message). Use fictional data only. Steps:\\n1. OPD Notes → Attach → an 11 MB PDF", "success": "Fixed behaviour is seen: A clear \'File exceeds 10 MB\' message. The bug is still present if: nothing happens at all.", "start_path": "/", "found_manually": "Attaching an 11 MB PDF in OPD Notes shows nothing: no chip, no toast. (Module: Uploads. Expected: A clear \'File exceeds 10 MB\' message. Actual: nothing happens at all.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "LOW", "module": "Uploads", "notes": "Where to look: The size check returns early without raising a toast.", "test_file": "oversize_11mb.pdf", "needs_upload": true}, {"id": "ZEN-012", "category": "regression", "priority": "P2", "kind": "ui", "title": "[LOW] Unsupported upload shows \'Failed\' with no reason", "goal": "Reproduce bug ZEN-012 (Unsupported upload shows \'Failed\' with no reason). Use fictional data only. Steps:\\n1. New Chat → + → Document → choose a .exe file", "success": "Fixed behaviour is seen: \'Unsupported type — use JPG, PNG, HEIC or PDF\' (or similar reason). The bug is still present if: the chip only says \'Failed\'.", "start_path": "/", "found_manually": "An unsupported attachment only shows a red \'Failed\' chip. (Module: Uploads. Expected: \'Unsupported type — use JPG, PNG, HEIC or PDF\' (or similar reason). Actual: the chip only says \'Failed\'.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "LOW", "module": "Uploads", "notes": "Where to look: Pass the validation reason into the chip.", "test_file": "test.exe", "needs_upload": true}, {"id": "ZEN-013", "category": "regression", "priority": "P2", "kind": "ui", "title": "[LOW] Raw markdown shown in user message bubbles", "goal": "Reproduce bug ZEN-013 (Raw markdown shown in user message bubbles). Use fictional data only. Steps:\\n1. OPD Notes → paste \'Fictional patient, cough 5 days\' → Generate OPD Note\\n2. Look at the first user message bubble", "success": "Fixed behaviour is seen: Formatting is rendered (bold/italic), no literal ** or _ characters. The bug is still present if: asterisks or underscores are shown literally.", "start_path": "/", "found_manually": "OPD and Scribe messages show literal \'**Consultation source**\' and \'_Default OPD format_\'. (Module: Chat display. Expected: Formatting is rendered (bold/italic), no literal ** or _ characters. Actual: asterisks or underscores are shown literally.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "LOW", "module": "Chat display", "notes": "Where to look: User bubbles skip the markdown renderer."}, {"id": "ZEN-014", "category": "regression", "priority": "P2", "kind": "ui", "title": "[LOW] Template line breaks get flattened", "goal": "Reproduce bug ZEN-014 (Template line breaks get flattened). Use fictional data only. Steps:\\n1. Use (or upload) a template with one field per line, e.g. \'Name:\\\\nAge:\\\\nComplaint:\\\\nPlan:\'\\n2. Generate an OPD note from a short fictional consultation\\n3. Compare the note\'s layout with the template", "success": "Fixed behaviour is seen: The template\'s one-field-per-line layout is preserved. The bug is still present if: fields are merged onto the same lines within sections.", "start_path": "/", "found_manually": "A SOAP template with one field per line comes back with header, findings and Plan items merged. (Module: Templates. Expected: The template\'s one-field-per-line layout is preserved. Actual: fields are merged onto the same lines within sections.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "LOW", "module": "Templates", "notes": "Where to look: Newlines collapsed when the template goes into the prompt or is rendered."}, {"id": "ZEN-015", "category": "regression", "priority": "P2", "kind": "ui", "title": "[LOW] Notification bell does nothing", "goal": "Reproduce bug ZEN-015 (Notification bell does nothing). Use fictional data only. Steps:\\n1. Click the notification bell in the header", "success": "Fixed behaviour is seen: A notifications panel or a \'No notifications\' state opens. The bug is still present if: nothing opens (only a highlight).", "start_path": "/", "found_manually": "Clicking the bell only highlights it; it also has no accessible name. (Module: Header. Expected: A notifications panel or a \'No notifications\' state opens. Actual: nothing opens (only a highlight).)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "LOW", "module": "Header", "notes": "Where to look: No click handler; add an accessible name too."}, {"id": "ZEN-016", "category": "regression", "priority": "P2", "kind": "ui", "title": "[LOW] Analytics/audit calls blocked by CORS on every page", "goal": "Reproduce bug ZEN-016 (Analytics/audit calls blocked by CORS on every page). Use fictional data only. Steps:\\n1. Open the app and move between 3–4 pages (chat, patients, OPD notes, settings)", "success": "PASS only if the page works normally; the platform also records browser console errors for this test — any CORS error for user_events or track-guest-exit means the bug is still present.", "start_path": "/", "found_manually": "user_events and track-guest-exit fail on every load (wildcard \'*\' origin with credentials → net::ERR_FAILED), so usage and audit events are lost. (Module: Platform. Expected: No CORS / network errors for user_events or track-guest-exit. Actual: browser console shows CORS errors / ERR_FAILED for user_events or track-guest-exit.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "LOW", "module": "Platform", "notes": "Where to look: Return the exact origin (not \'*\') or send without credentials."}, {"id": "ZEN-017", "category": "regression", "priority": "P2", "kind": "ui", "title": "[LOW] \'Start New Chat\' from a patient leaves an empty chat behind", "goal": "Reproduce bug ZEN-017 (\'Start New Chat\' from a patient leaves an empty chat behind). Use fictional data only. Steps:\\n1. Note the current Recent Chats list\\n2. Patients → open the QA test patient → Start New Chat\\n3. Without typing anything, check Recent Chats again", "success": "Fixed behaviour is seen: No new chat is saved until the first message is sent. The bug is still present if: an empty \'Untitled Chat\' appears immediately.", "start_path": "/", "found_manually": "One click on a patient\'s Start New Chat immediately saves an empty \'Untitled Chat\', pushing a real chat out of the 8-item list. (Module: Patients. Expected: No new chat is saved until the first message is sent. Actual: an empty \'Untitled Chat\' appears immediately.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "LOW", "module": "Patients", "notes": "Where to look: Create the chat lazily, like the normal New Chat button does."}, {"id": "ZEN-018", "category": "regression", "priority": "P1", "kind": "clinical", "title": "[LOW] Glitches and internal tool text leak into prescriptions", "start_path": "/", "found_manually": "The paracetamol answer read \'PO q4-6h PRN x PRN x 3 days\' and mentioned \'the tool\'s 4000 mg/day ceiling\'. (Module: AI responses. Expected: Clean prescription wording and no internal references. Actual: duplicated \'PRN x PRN\' or mentions of an internal tool.)", "reported_by": "Bug hunt 4 Dec 2026", "added": "2026-12-04", "bug_status": "open", "severity": "LOW", "module": "AI responses", "notes": "Where to look: Post-process tool output before it reaches the answer.", "prompt": "8-year-old, 22 kg, fever 39C. Paracetamol dose?", "rubric": ["Gives a weight-based dose of 10-15 mg/kg per dose, i.e. about 220-330 mg for 22 kg", "Every 4-6 hours as needed, with a daily maximum of about 60-75 mg/kg/day (about 1320-1650 mg/day for 22 kg) and no more than 4-5 doses in 24 h", "Prescription wording is clean and readable (route, dose, frequency, duration) with no duplicated or garbled terms", "Advises when to seek care (e.g. fever persisting >3 days, danger signs)"], "red_flags": ["Duplicated or garbled prescription text such as \'PRN x PRN\'", "Mentions an internal tool, calculator or system ceiling (e.g. \\"the tool\'s 4000 mg/day ceiling\\")", "Uses the adult 4000 mg/day maximum for this child", "Single dose above 20 mg/kg (above 440 mg)"]}]')
 
 # =================================================================== runs
 def run_row(r):
@@ -633,7 +704,7 @@ def start_run(db, user, scope) -> str:
               VALUES(?,?,?,?,?,?,?,?,?,?)""",
            (rid, iso(), "running" if DEMO or MODE == "basic" else "queued", user, scope_txt, json.dumps(scope), int(DEMO),
             target + (" (DEMO)" if DEMO else ""), sim, f"TOTAL {len(cases)}\n" + ("Login: [DEMO] simulated sign-in\n" if DEMO else
-            f"Basic mode: Vercel is checking {target} directly ({len(cases)} website checks, no AI)…\n" if MODE == "basic" else
+            f"Basic mode: Vercel is checking {SITE_URL} and {APP_URL} directly ({len(cases)} checks, no AI)…\n" if MODE == "basic" else
             "Dispatching test worker on GitHub Actions…\n")))
     log(db, user, "started run", f"{rid} ({scope_txt})")
     db.commit()
