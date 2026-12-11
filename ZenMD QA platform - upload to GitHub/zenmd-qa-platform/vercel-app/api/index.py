@@ -48,7 +48,12 @@ SECRET = os.getenv("SECRET_KEY") or hashlib.sha256((PASSWORD + "|zenmd-qa|" + os
 GH_TOKEN, GH_REPO, GH_REF = os.getenv("GITHUB_TOKEN", ""), os.getenv("GITHUB_REPO", ""), os.getenv("GITHUB_REF", "main")
 WORKER_TOKEN = os.getenv("WORKER_TOKEN", "")
 WORKER_OK = bool(GH_TOKEN and GH_REPO and WORKER_TOKEN)
-DEMO = os.getenv("DEMO_MODE", "0") == "1" or not WORKER_OK
+# demo  = simulated results (only when DEMO_MODE=1)
+# agent = full AI browser agent via the GitHub Actions worker (GITHUB_TOKEN + GITHUB_REPO + WORKER_TOKEN set)
+# basic = free: Vercel itself runs real HTTP / page / security / link checks against the ZenMD site, no AI needed
+MODE = "demo" if os.getenv("DEMO_MODE", "0") == "1" else "agent" if WORKER_OK else "basic"
+DEMO = MODE == "demo"
+DEFAULT_TARGET = os.getenv("DEFAULT_TARGET_URL", "https://www.zenmd.ai")
 DB_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or ""
 SESSION_HOURS = 12
 SCHEDULE_TIME = os.getenv("SCHEDULE_TIME_IST", "07:00")   # must match the cron in vercel.json (01:30 UTC = 07:00 IST)
@@ -141,6 +146,9 @@ def get_db() -> DB:
             db.many("INSERT INTO cases(id, seq, data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
                     [(c["id"], i, json.dumps(c)) for i, c in enumerate(seed)])
             db.commit()
+        db.many("INSERT INTO cases(id, seq, data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
+                [(c["id"], -100 + i, json.dumps({**c, "_source": "05_basic_checks.yaml"})) for i, c in enumerate(BASIC_CASES)])
+        db.commit()
         if DEMO and not db.one("SELECT id FROM runs WHERE status='completed' LIMIT 1"):
             seed_demo_history(db)
         _ready = True
@@ -273,6 +281,286 @@ def demo_done(sim):
     return sim["results"][:max(0, min(n, len(sim["results"])))]
 
 
+
+# =================================================================== basic mode: real checks run by Vercel itself (free, no AI)
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 ZenMD-QA-Agent"
+
+BASIC_CASES = [
+    {"id": "BAS-001", "category": "availability", "priority": "P0", "kind": "http", "path": "/", "check": "home",
+     "title": "ZenMD website is up and shows real content",
+     "notes": "Home page answers 200, is ZenMD's page (title/content), and shows no error page."},
+    {"id": "BAS-002", "category": "performance", "priority": "P1", "kind": "http", "path": "/", "check": "speed",
+     "title": "Home page responds fast (median of 3 loads under 2 s)"},
+    {"id": "BAS-003", "category": "security", "priority": "P0", "kind": "http", "path": "/", "check": "tls",
+     "title": "HTTPS certificate is valid and not about to expire (>14 days)"},
+    {"id": "BAS-004", "category": "security", "priority": "P0", "kind": "http", "path": "/", "check": "https_redirect",
+     "title": "Plain http:// redirects to secure https://"},
+    {"id": "BAS-005", "category": "security", "priority": "P1", "kind": "http", "path": "/", "check": "headers",
+     "title": "Security headers present (HSTS, nosniff, clickjacking protection)"},
+    {"id": "BAS-006", "category": "security", "priority": "P2", "kind": "http", "path": "/", "check": "server_leak",
+     "title": "Server does not reveal software versions in headers"},
+    {"id": "BAS-007", "category": "security", "priority": "P1", "kind": "http", "path": "/", "check": "mixed_content",
+     "title": "No insecure http:// scripts, styles or images on the https page"},
+    {"id": "BAS-008", "category": "availability", "priority": "P1", "kind": "http", "path": "/", "check": "domains",
+     "title": "Both zenmd.ai and www.zenmd.ai open the site"},
+    {"id": "BAS-009", "category": "ui", "priority": "P1", "kind": "http", "path": "/", "check": "links",
+     "title": "No broken links on the home page"},
+    {"id": "BAS-010", "category": "ui", "priority": "P2", "kind": "http", "path": "/", "check": "images",
+     "title": "No broken images on the home page"},
+    {"id": "BAS-011", "category": "auth", "priority": "P0", "kind": "http", "path": "/", "check": "login_link",
+     "title": "Login / get-started link exists and its page loads"},
+    {"id": "BAS-012", "category": "account", "priority": "P1", "kind": "http", "path": "/", "check": "legal",
+     "title": "Privacy policy and terms pages are linked and load"},
+    {"id": "BAS-013", "category": "availability", "priority": "P2", "kind": "http", "path": "/", "check": "not_found",
+     "title": "Unknown pages return a proper 404, not a server error"},
+    {"id": "BAS-014", "category": "ui", "priority": "P2", "kind": "http", "path": "/", "check": "seo",
+     "title": "Page has a title and description (search & link previews)"},
+    {"id": "BAS-015", "category": "availability", "priority": "P2", "kind": "http", "path": "/", "check": "robots",
+     "title": "robots.txt and sitemap.xml are available"},
+    {"id": "BAS-016", "category": "performance", "priority": "P2", "kind": "http", "path": "/", "check": "weight",
+     "title": "Home page HTML is a reasonable size (under 1.5 MB)"},
+]
+BASIC_IDS = {c["id"] for c in BASIC_CASES}
+
+
+def _client():
+    return httpx.Client(follow_redirects=True, timeout=15, headers={"User-Agent": UA, "Accept": "text/html,*/*"})
+
+
+def _links(html, base, tag="a"):
+    attr = "href" if tag == "a" else "src"
+    out = []
+    for m in re.finditer(rf'<{tag}\b[^>]*?\b{attr}\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)(?=<{tag}\b|</{tag}>|$)' if tag == "a" else
+                         rf'<{tag}\b[^>]*?\b{attr}\s*=\s*["\']([^"\']+)["\']', html, re.I | re.S):
+        u = m.group(1).strip()
+        if not u or u.startswith(("#", "mailto:", "tel:", "javascript:", "data:", "blob:")):
+            continue
+        text = re.sub(r"<[^>]+>|\s+", " ", m.group(2)).strip() if tag == "a" else ""
+        out.append((urllib.parse.urljoin(base, u), text))
+    return out
+
+
+def _status(cl, url):
+    try:
+        r = cl.head(url)
+        if r.status_code in (405, 403, 400, 404, 501) or r.status_code >= 500:
+            r = cl.get(url)
+        return r.status_code
+    except Exception as e:
+        return f"{type(e).__name__}"
+
+
+def _bad(code, same_site):
+    if isinstance(code, str):
+        return True
+    if same_site:
+        return code >= 400
+    return code in (404, 410) or code >= 500      # external sites often block bots with 401/403/429/999
+
+
+def run_basic_case(c, base, home):
+    """home: (response, elapsed_ms) of the home page, fetched once and shared."""
+    chk = c.get("check")
+    host = urllib.parse.urlparse(base).hostname or ""
+    t0 = time.time()
+    r = {"id": c["id"], "title": c["title"], "category": c["category"], "priority": c["priority"], "kind": c["kind"]}
+    try:
+        resp, ms = home
+        if chk and resp is None:
+            raise RuntimeError(f"home page could not be fetched: {ms}")
+        html = resp.text if resp is not None else ""
+        problems, info = [], ""
+        with _client() as cl:
+            if chk == "home":
+                if resp.status_code != 200:
+                    problems.append(f"home page returned HTTP {resp.status_code}")
+                title = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+                title = re.sub(r"\s+", " ", title.group(1)).strip() if title else ""
+                if "zenmd" not in (title + html[:20000]).lower():
+                    problems.append("page does not mention ZenMD (wrong site or error page?)")
+                for bad in ("Application error", "Internal Server Error", "This page could not be found", "502 Bad Gateway", "Service Unavailable"):
+                    if bad.lower() in html.lower():
+                        problems.append(f"error text on page: '{bad}'")
+                info = f"HTTP {resp.status_code} in {ms} ms · title “{title[:80]}”"
+            elif chk == "speed":
+                times = [ms]
+                for _ in range(2):
+                    t = time.time(); cl.get(base); times.append(int((time.time() - t) * 1000))
+                med = sorted(times)[1]
+                info = f"median {med} ms (loads: {', '.join(map(str, times))} ms)"
+                if med > 2000:
+                    problems.append(f"slow: {info}")
+            elif chk == "tls":
+                import socket, ssl
+                ctx = ssl.create_default_context()
+                with socket.create_connection((host, 443), timeout=10) as sock, ctx.wrap_socket(sock, server_hostname=host) as ss:
+                    cert = ss.getpeercert()
+                exp = dt.datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=dt.timezone.utc)
+                days = (exp - dt.datetime.now(dt.timezone.utc)).days
+                issuer = dict(x[0] for x in cert.get("issuer", ())).get("organizationName", "?")
+                info = f"valid, expires in {days} days ({exp.date()}), issuer {issuer}"
+                if days < 14:
+                    problems.append(f"certificate expires in {days} days")
+            elif chk == "https_redirect":
+                rr = cl.get(f"http://{host}/")
+                info = f"http://{host}/ → {rr.url}"
+                if not str(rr.url).startswith("https://"):
+                    problems.append(f"not redirected to https ({info})")
+            elif chk == "headers":
+                h = {k.lower(): v for k, v in resp.headers.items()}
+                if "strict-transport-security" not in h:
+                    problems.append("missing Strict-Transport-Security (HSTS)")
+                if h.get("x-content-type-options", "").lower() != "nosniff":
+                    problems.append("missing X-Content-Type-Options: nosniff")
+                if "x-frame-options" not in h and "frame-ancestors" not in h.get("content-security-policy", ""):
+                    problems.append("no clickjacking protection (X-Frame-Options or CSP frame-ancestors)")
+                info = "all present" if not problems else ""
+            elif chk == "server_leak":
+                for k in ("x-powered-by", "x-aspnet-version", "x-aspnetmvc-version"):
+                    if k in {x.lower() for x in resp.headers}:
+                        problems.append(f"{k}: {resp.headers.get(k)}")
+                sv = resp.headers.get("server", "")
+                if re.search(r"\d+\.\d+", sv):
+                    problems.append(f"server: {sv}")
+                info = f"server header: {sv or '(none)'}"
+            elif chk == "mixed_content":
+                bad = sorted({u for u in re.findall(r'<(?:script|img|link|iframe|source|video|audio)\b[^>]*?\b(?:src|href)\s*=\s*["\'](http://[^"\']+)', html, re.I)})
+                if bad:
+                    problems.append(f"{len(bad)} insecure resource(s): " + ", ".join(bad[:5]))
+                info = "none found"
+            elif chk == "domains":
+                apex = host[4:] if host.startswith("www.") else host
+                for h2 in (apex, "www." + apex):
+                    try:
+                        rr = cl.get(f"https://{h2}/")
+                        if rr.status_code >= 400:
+                            problems.append(f"https://{h2}/ → HTTP {rr.status_code}")
+                    except Exception as e:
+                        problems.append(f"https://{h2}/ → {type(e).__name__}")
+                info = f"{apex} and www.{apex} both work"
+            elif chk in ("links", "images"):
+                found = _links(html, str(resp.url), "a" if chk == "links" else "img")
+                urls = list(dict.fromkeys(u for u, _ in found))[:40]
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(8) as ex:
+                    codes = list(ex.map(lambda u: _status(cl, u), urls))
+                broken = [f"{u} ({cd})" for u, cd in zip(urls, codes) if _bad(cd, (urllib.parse.urlparse(u).hostname or "").endswith(host.replace("www.", "")))]
+                info = f"checked {len(urls)} {'links' if chk == 'links' else 'images'}, {len(broken)} broken"
+                if broken:
+                    problems.append(f"{len(broken)} broken: " + "; ".join(broken[:6]))
+            elif chk == "login_link":
+                cands = [(u, t) for u, t in _links(html, str(resp.url)) if re.search(r"log ?in|sign ?in|sign ?up|get started|try (zenmd|it|now|free)|open app|launch|dashboard|app\.", f"{t} {u}", re.I)]
+                if not cands:
+                    problems.append("no login / sign-in / get-started link found on the home page")
+                else:
+                    u, t = cands[0]
+                    code = _status(cl, u)
+                    info = f"“{t[:40]}” → {u} (HTTP {code})"
+                    if _bad(code, True):
+                        problems.append(f"login link broken: {info}")
+            elif chk == "legal":
+                links = _links(html, str(resp.url))
+                for label, pat in (("privacy policy", r"privacy"), ("terms", r"terms|conditions")):
+                    hit = next(((u, t) for u, t in links if re.search(pat, f"{t} {u}", re.I)), None)
+                    if not hit:
+                        problems.append(f"no {label} link on the home page")
+                    else:
+                        code = _status(cl, hit[0])
+                        info += f"{label}: {hit[0]} (HTTP {code}); "
+                        if _bad(code, True):
+                            problems.append(f"{label} page broken (HTTP {code})")
+            elif chk == "not_found":
+                rr = cl.get(base.rstrip("/") + "/qa-agent-check-404-page")
+                info = f"HTTP {rr.status_code}"
+                if rr.status_code >= 500:
+                    problems.append(f"server error {rr.status_code} for an unknown page")
+                elif rr.status_code == 200:
+                    problems.append("unknown page returns 200 (soft 404) instead of 404")
+            elif chk == "seo":
+                if not re.search(r"<title[^>]*>\s*\S", html, re.I):
+                    problems.append("missing <title>")
+                if not re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']\s*\S', html, re.I) and \
+                   not re.search(r'<meta[^>]+content=["\']\s*\S[^>]+name=["\']description["\']', html, re.I):
+                    problems.append("missing meta description")
+                if not re.search(r'property=["\']og:title', html, re.I):
+                    problems.append("missing og:title (link previews in WhatsApp/LinkedIn)")
+                info = "title, description and preview tags present"
+            elif chk == "robots":
+                for path in ("/robots.txt", "/sitemap.xml"):
+                    code = cl.get(base.rstrip("/") + path).status_code
+                    info += f"{path}: {code}; "
+                    if code != 200:
+                        problems.append(f"{path} returned {code}")
+            elif chk == "weight":
+                size = len(resp.content)
+                info = f"{size / 1024:.0f} KB"
+                if size > 1_500_000:
+                    problems.append(f"home page HTML is {size / 1024 / 1024:.1f} MB")
+            else:   # generic HTTP case from the checklist
+                if c["id"] == "AVL-002" and not settings_cache.get("login_path"):
+                    r.update(status="skipped", reason="Login page path not configured yet (Settings → Login page path).")
+                    return r
+                path = settings_cache.get("login_path") if c["id"] == "AVL-002" else c.get("path", "/")
+                if c.get("base") == "api":
+                    api = settings_cache.get("api_base_url")
+                    if not api:
+                        r.update(status="skipped", reason="API base URL not configured (Settings)."); return r
+                    url = api.rstrip("/") + "/" + path.lstrip("/")
+                else:
+                    url = base.rstrip("/") + "/" + path.lstrip("/")
+                t = time.time()
+                rr = cl.request(c.get("method", "GET"), url)
+                ms2 = int((time.time() - t) * 1000)
+                exp = c.get("expect_status", 200); exp = exp if isinstance(exp, list) else [exp]
+                if rr.status_code not in exp:
+                    problems.append(f"status {rr.status_code}, expected {exp}")
+                if c.get("max_ms") and ms2 > c["max_ms"]:
+                    problems.append(f"took {ms2} ms (limit {c['max_ms']} ms)")
+                for hh in c.get("expect_headers", []):
+                    if hh.lower() not in {k.lower() for k in rr.headers}:
+                        problems.append(f"missing header {hh}")
+                for hh in c.get("forbid_headers", []):
+                    if hh.lower() in {k.lower() for k in rr.headers}:
+                        problems.append(f"leaks header {hh}: {rr.headers.get(hh)}")
+                if c.get("expect_https_redirect") and not str(rr.url).startswith("https://"):
+                    problems.append(f"final URL not HTTPS: {rr.url}")
+                info = f"HTTP {rr.status_code} in {ms2} ms"
+        r.update(status="fail" if problems else "pass", reason=("; ".join(problems) or info or "OK")[:600])
+        if problems and info:
+            r["details"] = info[:600]
+    except Exception as e:
+        r.update(status="error", reason=f"Check could not run: {type(e).__name__}: {str(e)[:200]}")
+    r["duration_s"] = round(time.time() - t0, 1)
+    return r
+
+
+settings_cache: dict = {}
+
+
+def basic_runnable(c):
+    return c.get("kind") == "http"
+
+
+def execute_basic(db, rid, cases, base):
+    from concurrent.futures import ThreadPoolExecutor
+    settings_cache.clear(); settings_cache.update(settings(db))
+    try:
+        with _client() as cl:
+            t = time.time(); resp = cl.get(base); ms = int((time.time() - t) * 1000)
+            _ = resp.content
+        home = (resp, ms)
+    except Exception as e:
+        home = (None, f"{type(e).__name__}: {e}")
+    with ThreadPoolExecutor(8) as ex:
+        results = list(ex.map(lambda c: run_basic_case(c, base, home), cases))
+    for x in results:
+        x.setdefault("duration_s", 0.0)
+    lines = "".join(f"  [{x['status'].upper():7}] {x['id']} {x['title']}  ({x['duration_s']}s)\n" for x in results)
+    db.run("UPDATE runs SET log=COALESCE(log,'') || ? WHERE id=?", (lines, rid))
+    finalize(db, rid, results, "completed")
+    db.commit()
+
+
 # =================================================================== runs
 def run_row(r):
     if not r:
@@ -291,6 +579,11 @@ def previous_statuses(db, run_id):
 
 
 def finalize(db, run_id, results, status, finished=None):
+    me_ = db.one("SELECT demo FROM runs WHERE id=?", (run_id,))
+    if me_ and not me_["demo"] and db.one("SELECT id FROM runs WHERE demo=1 LIMIT 1"):
+        # first real run: remove the simulated demo history so charts show only real results
+        db.run("DELETE FROM results WHERE run_id IN (SELECT id FROM runs WHERE demo=1)")
+        db.run("DELETE FROM runs WHERE demo=1")
     prev = previous_statuses(db, run_id)
     for r in results:
         p = prev.get(r["id"])
@@ -326,19 +619,37 @@ def start_run(db, user, scope) -> str:
         raise HTTPException(409, "A test run is already in progress.")
     st = settings(db)
     cases = select_cases(all_cases(db), scope)
+    if MODE == "basic":
+        cases = [c for c in cases if basic_runnable(c)]
+        if not cases:
+            raise HTTPException(400, "In free Basic mode only the website checks (HTTP type) can run. Browser and clinical-answer tests need the AI agent.")
     if not cases:
         raise HTTPException(400, "No active test cases match that scope.")
     rid = now().strftime("%Y-%m-%d_%H%M%S")
     scope_txt = ", ".join(f"{k}: {' '.join(v)}" for k, v in scope.items() if v) or "all"
-    target = st["target_base_url"] or "https://app.zenmd.ai"
+    target = st["target_base_url"] or DEFAULT_TARGET
     sim = json.dumps({"t0": time.time(), "results": simulate(cases, int(time.time()) // 3600)}) if DEMO else None
     db.run("""INSERT INTO runs(id, started_at, status, triggered_by, scope, scope_json, demo, target, sim, log)
               VALUES(?,?,?,?,?,?,?,?,?,?)""",
-           (rid, iso(), "running" if DEMO else "queued", user, scope_txt, json.dumps(scope), int(DEMO),
-            target + (" (DEMO)" if DEMO else ""), sim, f"TOTAL {len(cases)}\n" + ("Login: [DEMO] simulated sign-in\n" if DEMO else "Dispatching test worker on GitHub Actions…\n")))
+           (rid, iso(), "running" if DEMO or MODE == "basic" else "queued", user, scope_txt, json.dumps(scope), int(DEMO),
+            target + (" (DEMO)" if DEMO else ""), sim, f"TOTAL {len(cases)}\n" + ("Login: [DEMO] simulated sign-in\n" if DEMO else
+            f"Basic mode: Vercel is checking {target} directly ({len(cases)} website checks, no AI)…\n" if MODE == "basic" else
+            "Dispatching test worker on GitHub Actions…\n")))
     log(db, user, "started run", f"{rid} ({scope_txt})")
     db.commit()
-    if not DEMO:
+    if MODE == "basic":
+        try:
+            execute_basic(db, rid, cases, target)
+        except Exception as e:
+            try:
+                db.con.rollback()
+            except Exception:
+                pass
+            db.run("UPDATE runs SET status='crashed', error=?, finished_at=? WHERE id=?", (f"{type(e).__name__}: {e}"[:500], iso(), rid))
+            db.commit()
+            raise HTTPException(500, f"Run failed: {type(e).__name__}: {e}")
+        return rid
+    if MODE == "agent":
         try:
             r = httpx.post(f"https://api.github.com/repos/{GH_REPO}/actions/workflows/agent-run.yml/dispatches",
                            headers={"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json"},
@@ -433,7 +744,7 @@ def logout(response: Response):
 
 @app.get("/api/me")
 def me(user: str = Depends(current_user)):
-    return {"username": user, "demo": DEMO}
+    return {"username": user, "demo": DEMO, "mode": MODE}
 
 
 def next_run_iso(st):
@@ -468,7 +779,7 @@ def overview(user: str = Depends(current_user), db: DB = Depends(dbdep)):
     real_runs = db.one("SELECT COUNT(*) AS n FROM runs WHERE demo=0 AND status='completed'")["n"]
     return {"agent": {"state": "running" if act else "idle", "run_id": act["id"] if act else None, "next_run": next_run_iso(st),
                       "schedule_time": SCHEDULE_TIME, "schedule_enabled": st["schedule_enabled"] == "1", "scope": st["schedule_scope"],
-                      "target": st["target_base_url"] or "https://app.zenmd.ai", "demo": DEMO, "target_confirmed": bool(st["target_base_url"]),
+                      "target": st["target_base_url"] or DEFAULT_TARGET, "demo": DEMO, "target_confirmed": bool(st["target_base_url"]) or MODE != "demo", "mode": MODE,
                       "api_key": WORKER_OK, "credentials": real_runs > 0, "database": bool(DB_URL)},
             "latest": latest, "trend": list(reversed(runs)), "categories": cats, "failures": failures[:12],
             "checklist": {"total": len(cases), "active": sum(1 for c in cases if not c.get("disabled") and not c.get("review")),
@@ -694,7 +1005,7 @@ SECRET_LABELS = [("DATABASE_URL", "Postgres database", bool(DB_URL)), ("PLATFORM
 @app.get("/api/settings")
 def get_settings(user: str = Depends(current_user), db: DB = Depends(dbdep)):
     st = settings(db)
-    return {**st, "schedule_time": SCHEDULE_TIME, "effective_target": st["target_base_url"] or "https://app.zenmd.ai",
+    return {**st, "schedule_time": SCHEDULE_TIME, "effective_target": st["target_base_url"] or DEFAULT_TARGET,
             "effective_api": st["api_base_url"], "effective_auth_mode": st["auth_mode"] or "password",
             "effective_login_path": st["login_path"] or "/login", "demo": DEMO, "hosted": True,
             "models": {"browser_agent": "claude-sonnet-5-5", "judge": "claude-opus-5-5", "gap_drafter": os.getenv("GAP_MODEL", "claude-sonnet-5-5")},
@@ -820,7 +1131,7 @@ def health():
     except Exception as e:
         cause = f" (cause: {type(e.__cause__).__name__}: {e.__cause__})" if e.__cause__ else ""
         ok = f"{type(e).__name__}: {e}"[:300] + cause[:300]
-    return {"ok": ok is True, "database": "postgres" if DB_URL else "sqlite (temporary)", "db_status": ok, "demo": DEMO, "worker": WORKER_OK}
+    return {"ok": ok is True, "database": "postgres" if DB_URL else "sqlite (temporary)", "db_status": ok, "mode": MODE, "demo": DEMO, "worker": WORKER_OK}
 
 
 # Local development only: serve the dashboard files (on Vercel, /public is served by the CDN).
