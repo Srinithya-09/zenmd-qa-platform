@@ -89,6 +89,11 @@ class DB:
         cur.execute(self._sql(sql), tuple(args))
         return cur
 
+    def many(self, sql, rows):
+        rows = [tuple(r) for r in rows]
+        if rows:
+            self.con.cursor().executemany(self._sql(sql), rows)   # psycopg pipelines this: one round trip, not one per row
+
     def all(self, sql, args=()):
         cur = self.run(sql, args)
         cols = [d[0] for d in cur.description]
@@ -133,10 +138,10 @@ def get_db() -> DB:
         db.commit()
         if not db.one("SELECT id FROM cases LIMIT 1"):
             seed = json.loads((HERE / "_seed_checklist.json").read_text())
-            for i, c in enumerate(seed):
-                db.run("INSERT INTO cases(id, seq, data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING", (c["id"], i, json.dumps(c)))
+            db.many("INSERT INTO cases(id, seq, data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
+                    [(c["id"], i, json.dumps(c)) for i, c in enumerate(seed)])
             db.commit()
-        if DEMO and not db.one("SELECT id FROM runs LIMIT 1"):
+        if DEMO and not db.one("SELECT id FROM runs WHERE status='completed' LIMIT 1"):
             seed_demo_history(db)
         _ready = True
     return db
@@ -242,16 +247,16 @@ def simulate(cases, seed, bias=0.0):
 def seed_demo_history(db):
     cases = select_cases(all_cases(db), {})
     base = now().replace(hour=7, minute=0, second=0, microsecond=0)
-    for d in range(14, 0, -1):
+    for d in range(10, 0, -1):
         day = base - dt.timedelta(days=d)
         rid = day.strftime("%Y-%m-%d_%H%M%S")
         if db.one("SELECT id FROM runs WHERE id=?", (rid,)):
             continue
         db.run("INSERT INTO runs(id, started_at, status, triggered_by, scope, demo, target) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
                (rid, iso(day), "running", "scheduler (demo)", "all", 1, "https://app.zenmd.ai (DEMO)"))
-        finalize(db, rid, simulate(cases, day.toordinal(), max(0, 0.08 - (14 - d) * 0.006)), "completed",
+        finalize(db, rid, simulate(cases, day.toordinal(), max(0, 0.08 - (10 - d) * 0.008)), "completed",
                  finished=day + dt.timedelta(minutes=34))
-    db.commit()
+        db.commit()
 
 
 def advance_demo(db):
@@ -287,12 +292,12 @@ def previous_statuses(db, run_id):
 
 def finalize(db, run_id, results, status, finished=None):
     prev = previous_statuses(db, run_id)
-    for i, r in enumerate(results):
+    for r in results:
         p = prev.get(r["id"])
         r["trend"] = ("NEW" if p is None else "REGRESSION" if p == "pass" and r["status"] in ("fail", "error") else
                       "FIXED" if p in ("fail", "error") and r["status"] == "pass" else "")
-        db.run("INSERT INTO results(run_id, case_id, seq, data) VALUES(?,?,?,?) ON CONFLICT(run_id, case_id) DO UPDATE SET data=excluded.data, seq=excluded.seq",
-               (run_id, r["id"], i, json.dumps(r)))
+    db.many("INSERT INTO results(run_id, case_id, seq, data) VALUES(?,?,?,?) ON CONFLICT(run_id, case_id) DO UPDATE SET data=excluded.data, seq=excluded.seq",
+            [(run_id, r["id"], i, json.dumps(r)) for i, r in enumerate(results)])
     cnt = lambda s: sum(1 for r in results if r["status"] == s)
     ex = [r for r in results if r["status"] in ("pass", "fail", "error")]
     scores = [r["grade"]["score"] for r in results if r.get("grade")]
@@ -771,9 +776,8 @@ async def worker_progress(run_id: str, request: Request, db: DB = Depends(dbdep)
     if body.get("log"):
         newlog = ((r["log"] or "") + body["log"])[-60000:]
         db.run("UPDATE runs SET log=? WHERE id=?", (newlog, run_id))
-    for i, res in enumerate(body.get("results", [])):
-        db.run("INSERT INTO results(run_id, case_id, seq, data) VALUES(?,?,?,?) ON CONFLICT(run_id, case_id) DO UPDATE SET data=excluded.data",
-               (run_id, res["id"], res.get("seq", i), json.dumps(res)))
+    db.many("INSERT INTO results(run_id, case_id, seq, data) VALUES(?,?,?,?) ON CONFLICT(run_id, case_id) DO UPDATE SET data=excluded.data",
+            [(run_id, res["id"], res.get("seq", i), json.dumps(res)) for i, res in enumerate(body.get("results", []))])
     db.commit()
     return {"status": r["status"]}     # worker stops if the run was stopped from the dashboard
 
